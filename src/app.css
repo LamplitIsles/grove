@@ -1055,6 +1055,8 @@ pre {
 }
 .session-list-heading {
   display: flex;
+  flex-wrap: wrap;
+  row-gap: 8px;
   align-items: center;
   justify-content: space-between;
   flex-direction: row;
@@ -1062,6 +1064,44 @@ pre {
   flex-shrink: 0;
   padding: 14px 20px;
   margin: 0;
+}
+.session-list-heading .organization-shortcuts {
+  flex: 1 1 0;
+}
+.session-title-search {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--muted-foreground);
+}
+.session-title-search:focus-within {
+  border-color: var(--primary);
+}
+.session-title-search input {
+  flex: 1;
+  min-width: 0;
+  color: var(--foreground);
+  outline: none;
+  font-size: 13px;
+}
+.session-search-result.session-open {
+  display: grid;
+  width: 100%;
+  gap: 2px;
+  padding: 8px;
+  text-align: left;
+}
+.session-search-result strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-search-result:hover {
+  background: var(--accent);
 }
 .session-list-heading h1 {
   min-width: 0;

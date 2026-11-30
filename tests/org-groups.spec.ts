@@ -22,6 +22,41 @@ test.beforeEach(async ({ request }) => {
 });
 
 for (const width of [1440, 390]) {
+  test(`search all open session titles in the sidebar at ${width}px`, async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    await page.goto(origin);
+    await openSidebar(page);
+    await chooseOrg(page, "personal");
+    const search = page.getByRole("searchbox", {
+      name: "Search session titles",
+    });
+    await search.fill("missing session title");
+    await expect(page.getByText("No matching sessions")).toBeVisible();
+    await search.fill("  VOICE  ");
+    const results = page.getByRole("region", { name: "Matching sessions" });
+    await expect(results.getByRole("button")).toHaveCount(2);
+    await expect(results).toContainText("Streaming voice input");
+    const member = results.getByRole("button", {
+      name: /Voice input guionai.*worker/i,
+    });
+    await expect(member).toBeVisible();
+    await expect(selectedOrg(page)).toHaveAccessibleName("personal");
+    await page.screenshot({ path: testInfo.outputPath("search.png") });
+    await search.fill("");
+    await expect(opened(page)).toContainText("Personal repository");
+    await search.fill("voice");
+    await member.click();
+    await page.mouse.move(width - 10, 10);
+    await expect(page.locator(".detail-slot > .agent-detail h1")).toHaveText(
+      "Voice input",
+    );
+    await openSidebar(page);
+    await expect(selectedOrg(page)).toHaveAccessibleName("guionai");
+    await expect(search).toHaveValue("");
+  });
+
   test(`organization dots count working trees and wrap after five at ${width}px`, async ({
     page,
     request,

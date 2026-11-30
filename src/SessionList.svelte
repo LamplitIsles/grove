@@ -7,7 +7,7 @@
   import ChoiceSelect from "./ChoiceSelect.svelte";
   import * as Sidebar from "$lib/components/ui/sidebar/index.js";
   import {environmentId} from "./project-identity";
-  import { ChevronRight, Plus, Zap, MessageCircle, GitBranch } from "@lucide/svelte";
+  import { ChevronRight, Plus, Search, Zap, MessageCircle, GitBranch } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -88,7 +88,15 @@
     }
   }
   export function visibleIds() { return navigationEntries.map(entry => entry.id); }
-  export function openVisible(id: string) { const entry = navigationEntries.find(entry => entry.id === id); if (entry) { onopen(id); void reveal(id, entry.recent); } }
+  export function openVisible(id: string) {
+    if (query) {
+      const match = matches.find(agent => agent.id === id);
+      if (match) openMatch(match);
+      return;
+    }
+    const entry = navigationEntries.find(entry => entry.id === id);
+    if (entry) { onopen(id); void reveal(id, entry.recent); }
+  }
   export function switchVisible(event: KeyboardEvent) {
     const index = navigationEntries.findIndex(entry => entry.id === selectedId);
     const number = /^(?:Digit|Numpad)([1-9])$/.exec(event.code);
@@ -99,6 +107,18 @@
   export function closeTarget() { const entry = document.activeElement?.closest<HTMLElement>("[data-agent-id][data-location]"); return agents.find(a => a.id === (entry?.dataset.agentId ?? focusedId) && a.role === "orc")?.id ?? null; }
   let list = $state<HTMLElement>(null!);
   const roots = $derived(agents.filter(a => a.role === "orc"));
+  let search = $state("");
+  const query = $derived(search.trim().toLowerCase());
+  const matches = $derived(query ? agents.filter(agent => !agent.closed && agent.title.toLowerCase().includes(query)) : []);
+  function searchOrg(agent: Agent) {
+    return groupKey(roots.find(root => root.id === agent.ownerId) ?? agent);
+  }
+  function openMatch(agent: Agent) {
+    const org = searchOrg(agent);
+    if (org !== "@loading") selectOrg(org);
+    search = "";
+    onopen(agent.id);
+  }
   const recentRoots = $derived.by(() => roots.filter(root => {
     const active = (a: Agent) => executionStatus(a) === "working" || a.state === "stopping" || !!a.workUnconfirmed || (a.followUpCount ?? 0) > 0;
     return active(root) || agents.some(a => a.ownerId === root.id && active(a)) ||
@@ -155,8 +175,19 @@
   $effect(() => { if (focusedId && !visible.some(a => a.id === focusedId) && !recentVisible.some(a => a.id === focusedId)) focusedId = null; });
   function toggle(id: string) { markMotion(id); if (expanded.includes(id) && agents.find(a => a.id === selectedId)?.ownerId === id) onopen(id); expanded = expanded.includes(id) ? expanded.filter(v => v !== id) : [...expanded, id]; }
   export async function reveal(id: string, recent?: boolean) { await tick(); const isRecent = recent ?? recentVisible.some(a => a.id === id); list?.querySelector<HTMLButtonElement>(`[data-location="${isRecent ? "recent" : "tree"}"][data-agent-id="${id}"]`)?.scrollIntoView({ block: "nearest" }); }
-  export function expandFocused() { const entry = document.activeElement?.closest<HTMLElement>('[data-location][data-agent-id]'); const agent = agents.find(a => a.id === (entry?.dataset.agentId ?? selectedId ?? focusedId)); if (agent?.role === "orc") toggle(agent.id); }
+  export function expandFocused() { if (query) return; const entry = document.activeElement?.closest<HTMLElement>('[data-location][data-agent-id]'); const agent = agents.find(a => a.id === (entry?.dataset.agentId ?? selectedId ?? focusedId)); if (agent?.role === "orc") toggle(agent.id); }
   export async function keydown(event: KeyboardEvent) {
+    if (query) {
+      const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>(".session-search-result"));
+      const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      if (event.key === "Enter" && index >= 0) { event.preventDefault(); buttons[index].click(); }
+      if (buttons.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        const next = event.key === "ArrowDown" ? index + 1 : index < 0 ? buttons.length - 1 : index - 1;
+        buttons[(next + buttons.length) % buttons.length].focus();
+      }
+      return;
+    }
     event.preventDefault();
     const entry = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-location][data-agent-id]") : null;
     const recentId = entry?.dataset.location === "recent" ? entry.dataset.agentId : !entry && recentVisible.some(a => a.id === selectedId) ? selectedId : null;
@@ -183,6 +214,7 @@
     if (focusedId) { await reveal(focusedId); list.querySelector<HTMLButtonElement>(`[data-location="tree"][data-agent-id="${focusedId}"]`)?.focus({ preventScroll: true }); }
   }
   const navigationEntries = $derived.by(() => {
+    if (query) return matches.map(agent => ({ id: agent.id, recent: false }));
     const seen = new Set<string>();
     return [...recentVisible.map(a => ({ id: a.id, recent: true })), ...visible.map(a => ({ id: a.id, recent: false }))].filter(entry => {
       if (seen.has(entry.id)) return false;
@@ -283,9 +315,26 @@
       <h1>{m.product()}</h1>
     {/if}
     <Button variant="ghost" size="icon-sm" aria-label={m.new_session()} onclick={onnew}><Plus /></Button>
+    <label class="session-title-search">
+      <Search size={15} aria-hidden="true" />
+      <input type="search" bind:value={search} placeholder="Search session titles" aria-label="Search session titles"
+        onkeydown={event => { if (event.key === "Escape" && search && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); search = ""; } }} />
+    </label>
   </Sidebar.Header>
 <Sidebar.Content class="session-list" aria-label={m.sessions()} bind:ref={list} onscroll={() => writePreference("list-scroll", list.scrollTop)}>
   {@render children?.()}
+  {#if query}
+    <section aria-label="Matching sessions">
+      {#each matches as agent (agent.id)}
+        {@const org = searchOrg(agent)}
+        <button class="session-search-result session-open" data-agent-id={agent.id} aria-current={selectedId === agent.id ? "true" : undefined} onclick={() => openMatch(agent)}>
+          <strong>{agent.title}</strong><span class="session-meta">{org === "@loading" ? agent.project.alias : org || "Ungrouped"} · {agent.role}</span>
+        </button>
+      {:else}
+        <p class="opened-empty" role="status">{loading ? m.loading() : "No matching sessions"}</p>
+      {/each}
+    </section>
+  {:else}
   {#if loading && !agents.length}<p class="list-empty" role="status">{m.loading()}</p>{:else if !roots.length}<div class="list-empty"><h2>{m.empty_heading()}</h2><p>{m.empty_help()}</p><Button size="sm" disabled={!connected} onclick={onnew}><Plus />{m.new_session()}</Button></div>{/if}
   <section class="recent-sessions" aria-label={m.recent_activity()}>
     <div class="recent-heading"><h2>{m.recent_activity()}</h2><ChoiceSelect size="sm" label={m.activity_window()} value={activityWindow} items={[{value:"1h",label:"1h"},{value:"4h",label:"4h"},{value:"1d",label:"1d"},{value:"1w",label:"1w"}]} onchange={value => onactivitywindow(value as Window)} /></div>
@@ -301,6 +350,7 @@
       </div>
     {/if}
   </section>
+  {/if}
 </Sidebar.Content>
 
 <div class="account-footer"><span class="account-avatar" style:background={user.color}>{user.name.slice(0,1).toUpperCase()}</span><span class="account-name" title={user.name}>{user.name}</span><div class="account-footer-actions"><span class="instance-version" title={version ? m.grove_version({version}) : m.grove_version_unknown()} aria-label={version ? m.grove_version({version}) : m.grove_version_unknown()}>{version ?? "—"}</span><Button variant="ghost" size="icon-sm" aria-label={m.settings()} title={m.settings()} onclick={onsettings}><Settings /></Button><Button variant="ghost" size="icon-sm" aria-label={m.sign_out()} title={m.sign_out()} onclick={onlogout}><LogOut /></Button></div></div>
