@@ -4,6 +4,7 @@ import {
   AppServerConnectionClosedError,
   AppServerServerRequestError,
 } from "@jaminzhou/codex-app-server-client";
+import { log } from "./log";
 import type {
   ReasoningEffort,
   v2,
@@ -92,6 +93,8 @@ function historySession(
 
 export class CodexRuntime implements Runtime {
   private managed?: Promise<CodexAppServerClient>;
+  private connecting = false;
+  private mcpReloads = 0;
   private managedTargets = new Map<string, string | undefined>();
   private readonly historyImages = new Map<
     string,
@@ -117,14 +120,27 @@ export class CodexRuntime implements Runtime {
 
   async reloadMcp() {
     // Do not spawn an app-server solely to reload an empty set of sessions.
-    if (this.managed)
-      await (await this.managed).call("config/mcpServer/reload", undefined);
+    const managed = this.managed;
+    if (!managed) return;
+    this.mcpReloads++;
+    try {
+      await (await managed).call("config/mcpServer/reload", undefined);
+    } finally {
+      this.mcpReloads--;
+    }
+  }
+  shutdownSnapshot() {
+    return {
+      codexConnectionState: this.connectionState(),
+      codexMcpReloads: this.mcpReloads,
+    };
   }
 
   // The promise is assigned before connecting so concurrent agents and catalog
   // reads share one Grove-owned process. It never attaches to a system daemon.
   private getCatalog(): Promise<CodexAppServerClient> {
     if (this.managed) return this.managed;
+    this.connecting = true;
     const client = new CodexAppServerClient({
       cwd: this.options.cwd,
       codexPath: this.options.codexPath ?? "codex",
@@ -149,17 +165,24 @@ export class CodexRuntime implements Runtime {
         await client.call("skills/extraRoots/set", {
           extraRoots: [fileURLToPath(new URL("../skills", import.meta.url))],
         });
+        if (this.managed === connecting) this.connecting = false;
         return client;
       })
       .catch(async (error) => {
-        if (this.managed === connecting) this.managed = undefined;
+        if (this.managed === connecting) {
+          this.managed = undefined;
+          this.connecting = false;
+        }
         await client.close();
         throw error;
       });
     this.managed = connecting;
     client.onError((error) => {
       if (!(error instanceof AppServerConnectionClosedError)) return;
-      if (this.managed === connecting) this.managed = undefined;
+      if (this.managed === connecting) {
+        this.managed = undefined;
+        this.connecting = false;
+      }
       for (const [id, owner] of this.threads)
         if (owner === client) {
           this.threads.delete(id);
@@ -1445,12 +1468,38 @@ export class CodexRuntime implements Runtime {
         "Native thread release unconfirmed. Inspect its outcome before closing.",
       );
   }
-  async close() {
+  connectionState() {
+    return !this.managed
+      ? "disconnected"
+      : this.connecting
+        ? "connecting"
+        : "ready";
+  }
+  private async closeManaged() {
     const managed = this.managed;
     this.managed = undefined;
+    this.connecting = false;
     this.threads.clear();
     this.emptyThreads.clear();
-    if (managed) await managed.then((client) => client.close()).catch(() => {});
+    if (managed) {
+      try {
+        await managed.then((client) => client.close());
+      } catch {
+        log.error({
+          event: "runtime.release",
+          backend: "codex",
+          status: "failed",
+        });
+        return false;
+      }
+    }
+    return true;
+  }
+  async close() {
+    await this.closeManaged();
+  }
+  async closeForShutdown() {
+    return this.closeManaged();
   }
 }
 

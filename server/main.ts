@@ -28,6 +28,7 @@ import { instanceVersion } from "./instance-version";
 import { instanceManager } from "./instance-manager";
 import { InstanceControls } from "./instance-controls";
 import { OrganizationReviewStore } from "./organization-review";
+import { log, shutdownPhase } from "./log";
 
 const { values } = parseArgs({
   args: Bun.argv.slice(2),
@@ -48,12 +49,28 @@ const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1 || port > 65535)
   throw new Error("Use a port between 1 and 65535");
 const localOrigin = `http://127.0.0.1:${port}`;
-const origin = values.origin ?? `http://localhost:${port}`;
+const configuredOrigin = values.origin ?? `http://localhost:${port}`;
+let parsedOrigin: URL;
+try {
+  parsedOrigin = new URL(configuredOrigin);
+} catch {
+  throw new Error(
+    "Use an HTTP(S) origin without credentials, path, query, or fragment",
+  );
+}
 if (
-  !["http:", "https:"].includes(new URL(origin).protocol) ||
-  new URL(origin).origin !== origin
+  !["http:", "https:"].includes(parsedOrigin.protocol) ||
+  parsedOrigin.username ||
+  parsedOrigin.password ||
+  parsedOrigin.pathname !== "/" ||
+  parsedOrigin.search ||
+  parsedOrigin.hash ||
+  parsedOrigin.origin !== configuredOrigin
 )
-  throw new Error("Use an HTTP(S) origin without a path");
+  throw new Error(
+    "Use an HTTP(S) origin without credentials, path, query, or fragment",
+  );
+const origin = parsedOrigin.origin;
 const directory =
   values.state ?? join(homedir(), ".local", "share", "flickgrove");
 const configPath =
@@ -92,13 +109,11 @@ if (values["pi-agent-dir"])
 // The same resolved locations drive Pi sessions and the configuration catalog.
 const piAgentDir = getAgentDir();
 const codexHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
-const runtime: MixedRuntime = new MixedRuntime(
-  codexRuntime,
-  new PiRuntime({
-    agentDir: piAgentDir,
-    tool: (token, name, args) => app.tool(token, name, args),
-  }),
-);
+const piRuntime = new PiRuntime({
+  agentDir: piAgentDir,
+  tool: (token, name, args) => app.tool(token, name, args),
+});
+const runtime: MixedRuntime = new MixedRuntime(codexRuntime, piRuntime);
 const app: Workspace = new Workspace({
   directory,
   runtime,
@@ -150,17 +165,31 @@ const server = servePeer(app, {
   hostname: values.listen!,
   port,
 });
-console.log(`FlickGrove is available at ${origin}`);
+log.info({ event: "server.started", origin });
 let stopping = false;
-const stop = async () => {
+const stop = async (signal: "SIGINT" | "SIGTERM") => {
   if (stopping) return;
   stopping = true;
-  await server.stop(true);
-  await app.prepareShutdown();
-  await runtime.close();
-  auth.close();
-  app.dispose();
+  log.info({
+    event: "shutdown.started",
+    signal,
+    uptimeMs: Math.round(process.uptime() * 1000),
+    ...codexRuntime.shutdownSnapshot(),
+    ...piRuntime.shutdownSnapshot(),
+  });
+  await shutdownPhase("http.stop", () => server.stop(true));
+  await shutdownPhase("workspace.prepare", () => app.prepareShutdown());
+  await runtime.closeForShutdown();
+  await shutdownPhase("auth.close", () => auth.close());
+  await shutdownPhase("workspace.dispose", () => app.dispose());
+  log.info({ event: "shutdown.complete" });
   process.exit(0);
 };
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
+const onSignal = (signal: "SIGINT" | "SIGTERM") => {
+  void stop(signal).catch(() => {
+    log.error({ event: "shutdown.failed" });
+    process.exit(1);
+  });
+};
+process.on("SIGINT", () => onSignal("SIGINT"));
+process.on("SIGTERM", () => onSignal("SIGTERM"));

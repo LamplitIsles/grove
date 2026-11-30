@@ -57,7 +57,12 @@ test("fake app-server receives per-input untrusted context on start and steer", 
       messages: [],
       deliveries: [],
     };
-    const handle = await runtime.open(agent, () => {});
+    expect(runtime.connectionState()).toBe("disconnected");
+    const opening = runtime.open(agent, () => {});
+    await Promise.resolve();
+    expect(runtime.connectionState()).toBe("connecting");
+    const handle = await opening;
+    expect(runtime.connectionState()).toBe("ready");
     await runtime.reloadMcp();
     const turn = await handle.send(
       "first",
@@ -114,6 +119,7 @@ test("fake app-server receives per-input untrusted context on start and steer", 
   } finally {
     try {
       await runtime.close();
+      expect(runtime.connectionState()).toBe("disconnected");
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

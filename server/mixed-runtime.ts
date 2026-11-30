@@ -11,6 +11,7 @@ import type {
   ProjectEnvironment,
 } from "../src/contracts";
 import { piThread, threadIdentity } from "./backend";
+import { shutdownPhase } from "./log";
 
 /** Routes native identities, including cursors, before touching either backend. */
 export class MixedRuntime implements Runtime {
@@ -192,6 +193,18 @@ export class MixedRuntime implements Runtime {
   }
   async close() {
     await Promise.all([this.codex.close(), this.pi.close()]);
+    this.catalogues.clear();
+  }
+  async closeForShutdown() {
+    const codex = this.codex as Runtime & {
+      closeForShutdown?: () => Promise<boolean>;
+    };
+    await Promise.all([
+      shutdownPhase<boolean | void>("codex.close", () =>
+        codex.closeForShutdown ? codex.closeForShutdown() : codex.close(),
+      ),
+      shutdownPhase("pi.close", () => this.pi.close()),
+    ]);
     this.catalogues.clear();
   }
 }

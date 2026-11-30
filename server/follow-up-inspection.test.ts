@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import { FakeRuntime, fixtureProjects } from "./testing";
 import { HostService } from "./hosts";
 import { invoke } from "./chord-methods";
 import { followUpInspectionSchema } from "../src/chord-contract";
+import { log } from "./log";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -57,6 +58,42 @@ async function fixture(backend: "codex" | "pi" = "codex") {
   expect(app.lookupFollowUp(agent.id, "unknown")?.status).toBe("uncertain");
   return { app, runtime, agent, directory };
 }
+
+test("shutdown records terminal evidence from same-turn native inspection", async () => {
+  const { app, runtime, agent } = await fixture();
+  const info = spyOn(log, "info");
+  try {
+    runtime.emit(agent.id, { type: "working", turnId: "native-turn" });
+    let release!: () => void, started!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    runtime.inspectOverride = async () => {
+      started();
+      await gate;
+      return { accepted: true, settled: true, turnId: "native-turn" };
+    };
+    const inspection = app.inspectFollowUp(agent.id, "unknown");
+    await entered;
+    runtime.interruptOverride = async () => {
+      release();
+    };
+    await app.prepareShutdown();
+    expect(await inspection).toMatchObject({ reason: "ready" });
+    const entries = info.mock.calls
+      .map((call) => call[0] as { event?: string; status?: string })
+      .filter((row) => row?.event === "shutdown.turn_wait");
+    expect(entries.map((row) => row.status)).toEqual(["observed"]);
+    expect(runtime.interruptions).toEqual([
+      { agentId: agent.id, turnId: "native-turn" },
+    ]);
+  } finally {
+    info.mockRestore();
+  }
+});
 
 test("unknown and read failure remain unknown; accepted receipt and terminal proof enable explicit continuation", async () => {
   const { app, runtime, agent, directory } = await fixture();

@@ -72,7 +72,7 @@ test("the advertised default address supports bootstrap and passkey sign-in", as
   const server = spawn("bun", args, {
     cwd,
     env,
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
   let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
   try {
@@ -85,15 +85,30 @@ test("the advertised default address supports bootstrap and passkey sign-in", as
         clearTimeout(timer);
         reject(new Error(`Server exited during startup: ${code}`));
       });
-      let output = "";
-      server.stdout!.on("data", (chunk) => {
-        output += chunk.toString();
-        const match = output.match(
-          /FlickGrove is available at (https?:\/\/\S+)/,
-        );
-        if (match) {
-          clearTimeout(timer);
-          resolve(match[1]);
+      let pending = "";
+      server.stderr!.setEncoding("utf8");
+      server.stderr!.on("data", (chunk: string) => {
+        pending += chunk;
+        let newline: number;
+        while ((newline = pending.indexOf("\n")) !== -1) {
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          let record: { event?: unknown; origin?: unknown };
+          try {
+            record = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (
+            record &&
+            typeof record === "object" &&
+            record.event === "server.started"
+          ) {
+            clearTimeout(timer);
+            if (typeof record.origin === "string") resolve(record.origin);
+            else reject(new Error("Startup event has no origin"));
+            return;
+          }
         }
       });
     });

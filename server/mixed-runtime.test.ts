@@ -7,6 +7,7 @@ import { HostService } from "./hosts";
 import { FakeRuntime, memberPresetsFixtureSync } from "./testing";
 import { MixedRuntime } from "./mixed-runtime";
 import { PiRuntime } from "./pi";
+import { CodexRuntime } from "./codex";
 import { threadIdentity } from "./backend";
 import {
   initializeReviewerConfig,
@@ -149,13 +150,16 @@ test("real Pi and Codex adapter form both mixed trees, with questions, reports, 
   };
   await writeFile(join(agentDir, "models.json"), JSON.stringify(configured));
   const captured = new Map<string, RuntimeAgent>();
+  const piHandles = new Map<string, RuntimeHandle>();
   class CapturedPi extends PiRuntime {
     override async open(
       agent: RuntimeAgent,
       notify: (event: RuntimeEvent) => void,
     ): Promise<RuntimeHandle> {
       captured.set(agent.id, structuredClone(agent));
-      return super.open(agent, notify);
+      const handle = await super.open(agent, notify);
+      piHandles.set(agent.id, handle);
+      return handle;
     }
   }
   const codex = new FakeRuntime();
@@ -208,6 +212,67 @@ test("real Pi and Codex adapter form both mixed trees, with questions, reports, 
     memberPresets,
   };
   app = new Workspace(options);
+  // Exercise the actual Workspace -> MixedRuntime -> Codex reload path while
+  // Pi has no open handles. The fake app-server never leaves this process.
+  const codexReload = new CodexRuntime({
+    cwd,
+    origin: () => "http://127.0.0.1:9",
+  });
+  const reloadWorkspace = new Workspace({
+    directory: join(home, "reload-workspace"),
+    runtime: new MixedRuntime(codexReload, pi),
+    projects: async () => [],
+    branches: { read: async () => null },
+  });
+  try {
+    const noOp = reloadWorkspace.reloadMcp();
+    expect(codexReload.shutdownSnapshot().codexMcpReloads).toBe(0);
+    await noOp;
+    expect(codexReload.shutdownSnapshot().codexMcpReloads).toBe(0);
+    let connect!: (value: { call: () => Promise<void> }) => void;
+    (codexReload as any).managed = new Promise((resolve) => {
+      connect = resolve;
+    });
+    const connecting = reloadWorkspace.reloadMcp();
+    try {
+      expect(codexReload.shutdownSnapshot().codexMcpReloads).toBe(1);
+      expect(pi.shutdownSnapshot().piMcpReloads).toBe(0);
+    } finally {
+      connect({ call: async () => {} });
+    }
+    expect((await connecting).results[0].status).toBe("requested");
+    expect(codexReload.shutdownSnapshot().codexMcpReloads).toBe(0);
+    for (const fails of [false, true]) {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      (codexReload as any).managed = Promise.resolve({
+        call: async () => {
+          await gate;
+          if (fails) throw new Error("fixture");
+        },
+      });
+      const pending = reloadWorkspace.reloadMcp();
+      try {
+        expect(codexReload.shutdownSnapshot().codexMcpReloads).toBe(1);
+        expect(pi.shutdownSnapshot()).toEqual({
+          piOpenSessions: 0,
+          piMcpReloads: 0,
+        });
+      } finally {
+        release();
+      }
+      expect((await pending).results[0].status).toBe(
+        fails ? "partial_or_unknown" : "requested",
+      );
+      expect(codexReload.shutdownSnapshot().codexMcpReloads).toBe(0);
+    }
+  } finally {
+    // The fake connection has no native process and must not escape the fixture.
+    (codexReload as any).managed = undefined;
+    reloadWorkspace.dispose();
+  }
   await app.selectMemberPreset("pi-members");
   const until = async (predicate: () => boolean) => {
     for (let i = 0; i < 1000; i++) {
@@ -263,6 +328,20 @@ test("real Pi and Codex adapter form both mixed trees, with questions, reports, 
         app.detail(worker.id).questions.length === 1 &&
         app.detail(worker.id).state === "idle",
     );
+    expect(pi.shutdownSnapshot()).toEqual({
+      piOpenSessions: 1,
+      piMcpReloads: 0,
+    });
+    const reload = piHandles.get(worker.id)!.reloadMcp!();
+    expect(pi.shutdownSnapshot()).toEqual({
+      piOpenSessions: 1,
+      piMcpReloads: 1,
+    });
+    await reload;
+    expect(pi.shutdownSnapshot()).toEqual({
+      piOpenSessions: 1,
+      piMcpReloads: 0,
+    });
     const projection = new HostService(app, {
       directory: join(home, "host"),
       origin: () => "http://127.0.0.1:1",

@@ -23,6 +23,7 @@ import { DeliveryRejected, RequestRefused } from "./runtime";
 import { FollowUpRejected } from "./workspace";
 import type { HostService } from "./hosts";
 import { voiceRelay, type VoiceSocketData } from "./voice";
+import { log } from "./log";
 
 type Channel = ReturnType<typeof connect>;
 export type SocketData = {
@@ -379,9 +380,7 @@ export const groveWebsocket = {
       socket.data.ping = crypto.randomUUID();
       socket.ping(socket.data.ping);
       socket.data.deadline = setTimeout(() => {
-        console.warn("[grove] browser pong timed out", {
-          peerId: socket.data.service.identity.id,
-        });
+        log.warn({ event: "browser.heartbeat_timeout" });
         socket.terminate();
       }, 10_000);
     }, 15_000);

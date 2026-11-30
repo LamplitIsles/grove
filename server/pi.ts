@@ -50,6 +50,10 @@ import {
 
 export class PiRuntime implements Runtime {
   private readonly handles = new Set<RuntimeHandle>();
+  private mcpReloads = 0;
+  shutdownSnapshot() {
+    return { piOpenSessions: this.handles.size, piMcpReloads: this.mcpReloads };
+  }
   private get sessionDir() {
     return join(this.options.agentDir, "grove-durable");
   }
@@ -568,6 +572,16 @@ export class PiRuntime implements Runtime {
       throw error;
     }
     this.handles.add(handle);
+    const reloadMcp = handle.reloadMcp;
+    if (reloadMcp)
+      handle.reloadMcp = async () => {
+        this.mcpReloads++;
+        try {
+          return await reloadMcp();
+        } finally {
+          this.mcpReloads--;
+        }
+      };
     const close = handle.close;
     const closeQuiescent = handle.closeQuiescent;
     handle.close = async () => {

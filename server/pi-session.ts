@@ -1,4 +1,5 @@
 import { join, resolve, dirname } from "node:path";
+import { log } from "./log";
 import { fileURLToPath } from "node:url";
 import { mkdir, readFile, access } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -731,7 +732,13 @@ export async function openPiSession(
                 "Pi observation failed. Inspect the original operation before continuing.",
             });
           } finally {
-            void cleanup().catch(() => {});
+            void cleanup().catch(() => {
+              log.error({
+                event: "runtime.release",
+                backend: "pi",
+                status: "failed",
+              });
+            });
           }
         }
       })

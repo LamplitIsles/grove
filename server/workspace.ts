@@ -1,4 +1,5 @@
 import { MessageNavigation } from "./message-navigation";
+import { log } from "./log";
 import { memberDelivery } from "./browser-presentation";
 import { codexMessageKind } from "./message-kind";
 import {
@@ -410,6 +411,19 @@ export class Workspace {
     );
   }
   private readonly completedTurns = new Set<string>();
+  // Diagnostics exist only for shutdown waiters; completedTurns also contains
+  // superseded and unverified turns and is not itself terminal evidence.
+  private readonly shutdownTurnEvidence = new Map<
+    string,
+    Set<(status: "observed" | "superseded" | "unknown") => void>
+  >();
+  private noteShutdownTurn(
+    key: string,
+    status: "observed" | "superseded" | "unknown",
+  ) {
+    for (const notify of this.shutdownTurnEvidence.get(key) ?? [])
+      notify(status);
+  }
   private readonly nativeEventVersions = new WeakMap<RuntimeAgent, number>();
   private readonly currentExecutions = new Map<
     string,
@@ -1034,6 +1048,7 @@ export class Workspace {
       this.finalFailures.delete(a.id);
       this.completedItems.delete(a.id);
       if (a.turnId && a.turnId !== event.turnId) {
+        this.noteShutdownTurn(`${a.id}/${a.turnId}`, "superseded");
         this.completedTurns.add(`${a.id}/${a.turnId}`);
       }
       a.execution = undefined;
@@ -1196,6 +1211,14 @@ export class Workspace {
         this.automaticFollowUps.delete(a.id);
       if (event.verified !== true || a.turnId !== event.turnId)
         a.piMemberTerminalVerified = undefined;
+      this.noteShutdownTurn(
+        `${a.id}/${event.turnId}`,
+        !event.replayed &&
+          event.verified !== false &&
+          ["completed", "failed", "interrupted"].includes(event.status)
+          ? "observed"
+          : "unknown",
+      );
       this.completedTurns.add(`${a.id}/${event.turnId}`);
       if (a.turnId === event.turnId) {
         if (
@@ -4406,6 +4429,7 @@ export class Workspace {
         a.workingSince = undefined;
       }
       this.completedTurns.add(`${id}/${native.turnId}`);
+      this.noteShutdownTurn(`${id}/${native.turnId}`, "observed");
       if (
         automatic &&
         !localCodex(a) &&
@@ -5875,16 +5899,24 @@ export class Workspace {
       turns.map(async ({ agent, handle, turnId }) => {
         let unsubscribe = () => {};
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const finished = new Promise<void>((resolve) => {
+        const key = `${agent.id}/${turnId}`;
+        let evidence: "observed" | "superseded" | "unknown" = "unknown";
+        const note = (value: typeof evidence) => {
+          evidence = value;
+        };
+        let observers = this.shutdownTurnEvidence.get(key);
+        if (!observers)
+          this.shutdownTurnEvidence.set(key, (observers = new Set()));
+        observers.add(note);
+        const finished = new Promise<
+          "observed" | "superseded" | "unknown" | "timeout" | "disposed"
+        >((resolve) => {
           const check = () => {
-            if (
-              this.disposed ||
-              this.completedTurns.has(`${agent.id}/${turnId}`)
-            )
-              resolve();
+            if (this.completedTurns.has(key)) resolve(evidence);
+            else if (this.disposed) resolve("disposed");
           };
           unsubscribe = this.subscribe(check);
-          timer = setTimeout(resolve, 4500);
+          timer = setTimeout(() => resolve("timeout"), 4500);
           check();
         });
         try {
@@ -5894,9 +5926,15 @@ export class Workspace {
             agent.stop?.status !== "unknown"
           )
             void handle.interrupt(turnId).catch(() => {});
-          await finished;
+          const status = await finished;
+          log[status === "timeout" ? "warn" : "info"]({
+            event: "shutdown.turn_wait",
+            status,
+          });
         } finally {
           unsubscribe();
+          observers.delete(note);
+          if (!observers.size) this.shutdownTurnEvidence.delete(key);
           if (timer) clearTimeout(timer);
         }
       }),
@@ -5918,7 +5956,7 @@ export class Workspace {
     this.liveBodyBytes = 0;
     this.connections.clear();
     void this.options.runtime.close().catch(() => {
-      console.error("Runtime shutdown could not release all resources");
+      log.error({ event: "runtime.release", status: "failed" });
     });
     this.store.close();
   }

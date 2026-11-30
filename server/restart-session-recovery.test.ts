@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test";
+import { test, expect, spyOn } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { CodexRuntime } from "./codex";
 import { Workspace } from "./workspace";
 import { memberPresetsFixtureSync } from "./testing";
+import { log as logger } from "./log";
 
 const until = async (f: () => boolean | Promise<boolean>) => {
   for (let i = 0; i < 300; i++) {
@@ -409,6 +410,8 @@ for (const ordering of ["event-first", "ack-first", "no-event"] as const) {
       return { app, runtime };
     };
     let f = make();
+    const infoLog = spyOn(logger, "info");
+    const warnLog = spyOn(logger, "warn");
     try {
       await writeFile(
         control,
@@ -439,6 +442,13 @@ for (const ordering of ["event-first", "ack-first", "no-event"] as const) {
       ).length;
       const started = Date.now();
       await f.app.prepareShutdown();
+      const waitRecords = [...infoLog.mock.calls, ...warnLog.mock.calls]
+        .map((call) => call[0] as { event?: string; status?: string })
+        .filter((row) => row?.event === "shutdown.turn_wait");
+      expect(waitRecords.map((row) => row.status)).toEqual([
+        ordering === "no-event" ? "timeout" : "observed",
+        ordering === "no-event" ? "timeout" : "observed",
+      ]);
       expect(Date.now() - started).toBeLessThan(8000); // Both waits share the deadline.
       const interrupts = (await calls()).filter(
         (r) => r.method === "turn/interrupt",
@@ -495,6 +505,8 @@ for (const ordering of ["event-first", "ack-first", "no-event"] as const) {
         ),
       ).toHaveLength(sendsBefore);
     } finally {
+      infoLog.mockRestore();
+      warnLog.mockRestore();
       await f.runtime.close();
       f.app.dispose();
       await rm(dir, { recursive: true, force: true });

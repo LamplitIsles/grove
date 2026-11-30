@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,67 @@ import { StaleTurn } from "./runtime";
 import { Database } from "bun:sqlite";
 import { HostService } from "./hosts";
 import { createHandler } from "./http";
+import { log } from "./log";
+
+for (const scenario of [
+  "superseded",
+  "unverified",
+  "replayed",
+  "terminal",
+] as const) {
+  test(`shutdown identifies ${scenario} turn evidence without changing its wait`, async () => {
+    const directory = mkdtempSync(join(tmpdir(), "grove-shutdown-evidence-"));
+    const runtime = new FakeRuntime();
+    const app = new Workspace({
+      directory,
+      runtime,
+      projects: async () => fixtureProjects,
+      branches: { read: async () => null },
+    });
+    const info = spyOn(log, "info");
+    try {
+      const owner = await app.createOrc("alpha");
+      await app.send(owner.id, "work", "first");
+      const turnId = app.detail(owner.id).turnId!;
+      runtime.interruptOverride = async (id) => {
+        // A different turn's terminal must not wake or prove this waiter.
+        runtime.emit(id, {
+          type: "completed",
+          turnId: "unrelated-turn",
+          status: "completed",
+        });
+        if (scenario === "superseded")
+          runtime.emit(id, { type: "working", turnId: "replacement-turn" });
+        else
+          runtime.emit(id, {
+            type: "completed",
+            turnId,
+            status: "interrupted",
+            ...(scenario === "unverified" ? { verified: false } : {}),
+            ...(scenario === "replayed" ? { replayed: true } : {}),
+          });
+      };
+      await app.prepareShutdown();
+      expect(runtime.interruptions).toEqual([{ agentId: owner.id, turnId }]);
+      const entries = info.mock.calls
+        .map((call) => call[0] as { event?: string; status?: string })
+        .filter((value) => value?.event === "shutdown.turn_wait");
+      expect(entries.map((value) => value.status)).toEqual([
+        scenario === "terminal"
+          ? "observed"
+          : scenario === "superseded"
+            ? "superseded"
+            : "unknown",
+      ]);
+      if (scenario === "superseded")
+        expect(app.detail(owner.id).turnId).toBe("replacement-turn");
+    } finally {
+      info.mockRestore();
+      app.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
 
 test("version requires a clean matching build and startup identity", () => {
   const commit = "a".repeat(40),
