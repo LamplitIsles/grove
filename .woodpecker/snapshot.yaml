@@ -51,7 +51,7 @@ steps:
         auth_file="$$(mktemp)"
         trap 'rm -f "$${auth_file}"' EXIT
         chmod 600 "$${auth_file}"
-        printf '%s\n' '//forgejo.n5.guion.io/api/packages/LamplitIsles/npm/:_authToken=$${FORGEJO_PACKAGES_TOKEN}' > "$${auth_file}"
+        printf '%s\n' '//code.sfang.space/api/packages/LamplitIsles/npm/:_authToken=$${FORGEJO_PACKAGES_TOKEN}' > "$${auth_file}"
         export NPM_CONFIG_USERCONFIG="$${auth_file}"
         sha256sum -c .snapshot-artifacts/snapshot.sha256
         node scripts/snapshot-publish.mjs publish .snapshot-artifacts/snapshot.tgz

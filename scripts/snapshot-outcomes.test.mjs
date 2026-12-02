@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -47,13 +48,16 @@ test("uncertain registry and publish outcomes never cause a blind replay", () =>
     );
     write(
       "bin/npm",
-      '#!/bin/sh\nprintf "called\\n" >> "$FIXTURE_CALLS"\nexit 1\n',
+      '#!/bin/sh\nprintf "%s\\n" "$@" >> "$FIXTURE_CALLS"\nexit 1\n',
       0o700,
     );
     write(
       "preload.mjs",
-      `globalThis.fetch = async () => {
+      `import { writeFileSync } from 'node:fs';
+    globalThis.fetch = async (url, options) => {
+      writeFileSync(process.env.FIXTURE_REQUEST, JSON.stringify({ url, authorization: options.headers.Authorization, redirect: options.redirect }));
       if (process.env.SCENARIO === 'unknown') throw new Error('synthetic network failure');
+      if (process.env.SCENARIO === 'forbidden') return new Response('', { status: 403 });
       if (process.env.SCENARIO === 'existing') return Response.json({ 'dist-tags': { latest: process.env.VERSION }, versions: { [process.env.VERSION]: { dist: { integrity: process.env.INTEGRITY } } } });
       return new Response('', { status: 404 });
     };`,
@@ -81,6 +85,7 @@ test("uncertain registry and publish outcomes never cause a blind replay", () =>
             CI_COMMIT_SHA: sha,
             FORGEJO_PACKAGES_TOKEN: "fixture-token",
             FIXTURE_CALLS: join(root, "calls"),
+            FIXTURE_REQUEST: join(root, "request"),
             VERSION: version,
             INTEGRITY: integrity,
             SCENARIO: scenario,
@@ -89,8 +94,23 @@ test("uncertain registry and publish outcomes never cause a blind replay", () =>
       );
     assert.notEqual(run("unknown").status, 0);
     assert.equal(run("existing").status, 0);
+    const forbidden = run("forbidden");
+    assert.notEqual(forbidden.status, 0);
+    assert.match(
+      forbidden.stderr,
+      /Cannot verify snapshot registry \(HTTP 403\)/,
+    );
+    assert.equal(existsSync(join(root, "calls")), false);
     assert.notEqual(run("publish-failure").status, 0);
-    assert.equal(readFileSync(join(root, "calls"), "utf8"), "called\n");
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "request"), "utf8")), {
+      url: "https://code.sfang.space/api/packages/LamplitIsles/npm/%40lamplitisles%2Fflickgrove",
+      authorization: "Bearer fixture-token",
+      redirect: "error",
+    });
+    assert.equal(
+      readFileSync(join(root, "calls"), "utf8"),
+      `publish\n${join(root, "snapshot.tgz")}\n--registry\nhttps://code.sfang.space/api/packages/LamplitIsles/npm/\n--tag\nlatest\n`,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

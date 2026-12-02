@@ -26,6 +26,13 @@ test("snapshot identity is tied to the complete commit", () => {
     ).version,
     version,
   );
+  assert.equal(
+    snapshotManifest(
+      { name: "@lamplitisles/flickgrove", version: "0.1.0" },
+      current,
+    ).publishConfig.registry,
+    "https://code.sfang.space/api/packages/LamplitIsles/npm/",
+  );
 });
 
 test("registry decisions require matching integrity and monotonic ancestry", () => {

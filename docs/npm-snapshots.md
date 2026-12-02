@@ -1,9 +1,10 @@
 # Forgejo npm snapshots
 
 Pushes to `main` build and verify `@lamplitisles/flickgrove`, then publish it to
-the LamplitIsles Forgejo npm registry. A snapshot version is the base package
-version followed by `-snapshot.g` and the complete source commit SHA. Publication
-does not install, restart, or deploy Grove.
+the LamplitIsles Forgejo npm registry at
+`https://code.sfang.space/api/packages/LamplitIsles/npm/`. A snapshot version is
+the base package version followed by `-snapshot.g` and the complete source commit
+SHA. Publication does not install, restart, or deploy Grove.
 
 The npm package root contains `server/main.ts`, `dist`, `drizzle`, `skills`,
 `templates`, and the runtime helpers and dependencies. Start the installed
