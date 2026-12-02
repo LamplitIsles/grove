@@ -22,36 +22,67 @@ test.beforeEach(async ({ request }) => {
 });
 
 for (const width of [1440, 390]) {
-  test(`search all open session titles in the sidebar at ${width}px`, async ({
+  test(`search open Orc titles in the sidebar at ${width}px`, async ({
     page,
   }, testInfo) => {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.goto(origin);
     await openSidebar(page);
     await chooseOrg(page, "personal");
-    const search = page.getByRole("searchbox", {
-      name: "Search session titles",
+    if (width === 390) await page.keyboard.press("Escape");
+    else await page.getByRole("button", { name: "Toggle Sidebar" }).click();
+    const search = page.getByRole("searchbox", { name: "Search Orc titles" });
+    if (width === 390) await expect(search).toBeHidden();
+    else
+      await expect(
+        page.locator('[data-slot="sidebar"][data-state]'),
+      ).toHaveAttribute("data-state", "collapsed");
+    await page.keyboard.press("Meta+k");
+    await expect(search).toBeFocused();
+    await openSidebar(page);
+    const detail = page.locator(
+      ".detail-slot > .agent-detail:not(.hover-preview)",
+    );
+    const draft = detail.getByRole("textbox", {
+      name: "Message Orc",
+      exact: true,
     });
-    await search.fill("missing session title");
+    await search.fill("Documentation for a very long Worker");
     await expect(page.getByText("No matching sessions")).toBeVisible();
     await search.fill("  VOICE  ");
     const results = page.getByRole("region", { name: "Matching sessions" });
-    await expect(results.getByRole("button")).toHaveCount(2);
-    await expect(results).toContainText("Streaming voice input");
-    const member = results.getByRole("button", {
-      name: /Voice input guionai.*worker/i,
+    const match = results.getByRole("button", {
+      name: "Streaming voice input guionai",
     });
-    await expect(member).toBeVisible();
+    await expect(results.getByRole("button")).toHaveCount(1);
+    await expect(match).toBeVisible();
     await expect(selectedOrg(page)).toHaveAccessibleName("personal");
-    await page.screenshot({ path: testInfo.outputPath("search.png") });
+    if (width === 1440) {
+      const previous = await detail.getAttribute("aria-label");
+      await draft.fill("Search keeps this draft");
+      await page.keyboard.press("Meta+k");
+      await expect(search).toBeFocused();
+      await expect(search).toHaveValue("  VOICE  ");
+      await match.hover();
+      const preview = page.locator(".hover-preview");
+      await expect(preview).toContainText("Streaming voice input");
+      await expect(preview).toContainText(
+        "Add streaming voice input and coordinate both projects.",
+      );
+      await expect(detail).toHaveAttribute("aria-label", previous!);
+      await page.screenshot({ path: testInfo.outputPath("search-hover.png") });
+      await page.mouse.move(500, 50);
+      await expect(preview).toHaveCount(0);
+      await expect(draft).toHaveValue("Search keeps this draft");
+    } else {
+      await page.screenshot({ path: testInfo.outputPath("search.png") });
+    }
     await search.fill("");
     await expect(opened(page)).toContainText("Personal repository");
     await search.fill("voice");
-    await member.click();
+    await match.click();
     await page.mouse.move(width - 10, 10);
-    await expect(page.locator(".detail-slot > .agent-detail h1")).toHaveText(
-      "Voice input",
-    );
+    await expect(detail).toHaveAttribute("aria-label", "Streaming voice input");
     await openSidebar(page);
     await expect(selectedOrg(page)).toHaveAccessibleName("guionai");
     await expect(search).toHaveValue("");
@@ -536,6 +567,16 @@ test.describe("touch Opened disclosure", () => {
     await organization(page, "personal").tap();
     await expect(selectedOrg(page)).toHaveAccessibleName("personal");
     await expect(opened(page)).toContainText("Personal repository");
+    await page
+      .getByRole("searchbox", { name: "Search Orc titles" })
+      .fill("voice");
+    await page
+      .getByRole("button", { name: "Streaming voice input guionai" })
+      .tap();
+    await expect(page.locator(".detail-slot > .agent-detail h1")).toHaveText(
+      "Streaming voice input",
+    );
+    await expect(page.locator(".hover-preview")).toHaveCount(0);
   });
 });
 

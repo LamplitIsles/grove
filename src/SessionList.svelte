@@ -108,13 +108,12 @@
   let list = $state<HTMLElement>(null!);
   const roots = $derived(agents.filter(a => a.role === "orc"));
   let search = $state("");
+  let searchField: HTMLInputElement;
+  export function focusSearch() { searchField?.focus(); }
   const query = $derived(search.trim().toLowerCase());
-  const matches = $derived(query ? agents.filter(agent => !agent.closed && agent.title.toLowerCase().includes(query)) : []);
-  function searchOrg(agent: Agent) {
-    return groupKey(roots.find(root => root.id === agent.ownerId) ?? agent);
-  }
+  const matches = $derived(query ? roots.filter(root => !root.closed && root.title.toLowerCase().includes(query)) : []);
   function openMatch(agent: Agent) {
-    const org = searchOrg(agent);
+    const org = groupKey(agent);
     if (org !== "@loading") selectOrg(org);
     search = "";
     onopen(agent.id);
@@ -317,7 +316,7 @@
     <Button variant="ghost" size="icon-sm" aria-label={m.new_session()} onclick={onnew}><Plus /></Button>
     <label class="session-title-search">
       <Search size={15} aria-hidden="true" />
-      <input type="search" bind:value={search} placeholder="Search session titles" aria-label="Search session titles"
+      <input type="search" bind:this={searchField} bind:value={search} placeholder={m.search_orc_titles()} aria-label={m.search_orc_titles()} aria-keyshortcuts="Meta+K"
         onkeydown={event => { if (event.key === "Escape" && search && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); search = ""; } }} />
     </label>
   </Sidebar.Header>
@@ -326,9 +325,9 @@
   {#if query}
     <section aria-label="Matching sessions">
       {#each matches as agent (agent.id)}
-        {@const org = searchOrg(agent)}
-        <button class="session-search-result session-open" data-agent-id={agent.id} aria-current={selectedId === agent.id ? "true" : undefined} onclick={() => openMatch(agent)}>
-          <strong>{agent.title}</strong><span class="session-meta">{org === "@loading" ? agent.project.alias : org || "Ungrouped"} · {agent.role}</span>
+        {@const org = groupKey(agent)}
+        <button class="session-search-result session-open" use:previewRow={agent.id} data-agent-id={agent.id} aria-current={selectedId === agent.id ? "true" : undefined} onclick={() => openMatch(agent)}>
+          <strong>{agent.title}</strong><span class="session-meta">{org === "@loading" ? agent.project.alias : org || "Ungrouped"}</span>
         </button>
       {:else}
         <p class="opened-empty" role="status">{loading ? m.loading() : "No matching sessions"}</p>
