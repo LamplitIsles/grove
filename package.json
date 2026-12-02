@@ -40,10 +40,12 @@
     "linkedom": "0.18.13",
     "markdown-it": "15.0.0",
     "marked": "^18.0.14",
+    "mathml-to-latex": "1.8.0",
     "mermaid": "^12.1.0",
     "pino": "^10.4.0",
     "sharp": "^0.35.5",
     "svelte": "^5.57.1",
+    "turndown": "7.2.5",
     "zod": "^4.6.5"
   },
   "devDependencies": {
