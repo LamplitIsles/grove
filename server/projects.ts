@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { Project } from "../src/contracts";
 
 // Parse only network remotes with an unambiguous owner/repository pair.
@@ -34,11 +35,12 @@ export function projectCatalogue(
 ): Project[] {
   return projects
     .filter((p) => !p.archived)
-    .map(({ alias, name, path, remote }) => ({
+    .map(({ alias, name, path, remote, worktree }) => ({
       alias,
       name: name || alias,
       path,
       owner: remoteOwner(remote),
+      ...(worktree === undefined ? {} : { worktree }),
     }));
 }
 
@@ -54,8 +56,19 @@ export async function registeredProjects(): Promise<Project[]> {
   ]);
   if (code)
     throw new Error(error.trim() || "Could not load registered projects");
-  const response = JSON.parse(text) as {
-    projects: (Project & { remote?: string; archived?: boolean })[];
-  };
+  const response = z
+    .object({
+      projects: z.array(
+        z.object({
+          alias: z.string().min(1),
+          name: z.string(),
+          path: z.string(),
+          remote: z.string().optional(),
+          archived: z.boolean().optional(),
+          worktree: z.boolean().optional(),
+        }),
+      ),
+    })
+    .parse(JSON.parse(text));
   return projectCatalogue(response.projects);
 }

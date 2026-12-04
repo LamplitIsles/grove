@@ -17,6 +17,7 @@ export interface ProjectEnvironment {
 }
 export interface Project {
   historyRef?: string;
+  worktree?: boolean;
   environment?: ProjectEnvironment;
   owner?: string | null;
   alias: string;

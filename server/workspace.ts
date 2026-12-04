@@ -2533,7 +2533,33 @@ export class Workspace {
           delete agent.restoreArchived;
         }
       };
-      return existing ? this.serialize(existing.id, restore) : restore();
+      // A saved ordinary remote checkout may contain OG's canonical path while
+      // the registration names a symlink. Lock the current registered identity,
+      // provided it is still bound to the same execution target.
+      let admissionProject = project;
+      if (
+        alias.startsWith("@saved:") &&
+        environmentId(project) !== "local" &&
+        !project.worktree
+      ) {
+        const registered = (await this.projects(environmentId(project))).find(
+          (entry) =>
+            entry.alias === project.alias &&
+            entry.environment?.target === project.environment?.target &&
+            !entry.worktree,
+        );
+        if (registered) admissionProject = registered;
+      }
+      const admissionKey = await this.projectAdmissionKey(admissionProject);
+      const guardedRestore = async () => {
+        await this.assertAdmissionIdentity(admissionProject, admissionKey);
+        return restore();
+      };
+      return existing
+        ? this.serialize(existing.id, () =>
+            this.serialize(admissionKey, guardedRestore),
+          )
+        : this.serialize(admissionKey, guardedRestore);
     });
   }
   private async executionSettings(settings?: Settings) {
@@ -2624,9 +2650,14 @@ export class Workspace {
           throw new RequestRefused("Session creation was not started");
         throw error;
       }
-      this.store.track(a, true);
-      this.state.agents.push(a);
-      this.save();
+      const admissionKey = await this.projectAdmissionKey(a.project);
+      await this.serialize(admissionKey, async () => {
+        await this.assertAdmissionIdentity(a.project, admissionKey);
+        this.assertInstanceAvailable();
+        this.store.track(a, true);
+        this.state.agents.push(a);
+        this.save();
+      });
       try {
         await this.handle(a);
       } catch (error) {
@@ -2732,6 +2763,38 @@ export class Workspace {
     if (a && this.treeActions.has(a.ownerId ?? a.id))
       throw new RequestRefused("Tree settings are being saved");
     return a;
+  }
+  private async projectAdmissionKey(project: Project) {
+    let path = project.path;
+    if (environmentId(project) !== "local") {
+      if (!this.options.environments || !project.environment)
+        throw new Error(
+          "Cannot verify project directories on the original device",
+        );
+      const [root] = await this.options.environments.directoryIdentities(
+        project.environment,
+        [path],
+      );
+      if (!root)
+        throw new Error(
+          "Cannot verify project directories on the original device",
+        );
+      path = root;
+    } else {
+      try {
+        path = realpathSync(path);
+      } catch {
+        /* Missing paths retain their saved identity. */
+      }
+    }
+    return `project-admission:${projectDirectoryKey({ ...project, path })}`;
+  }
+  private async assertAdmissionIdentity(project: Project, key: string) {
+    if (
+      environmentId(project) !== "local" &&
+      (await this.projectAdmissionKey(project)) !== key
+    )
+      throw new Error("Registered project directory changed during admission");
   }
   private serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
     let a: RuntimeAgent | undefined;
@@ -5295,7 +5358,9 @@ export class Workspace {
       case "worker_start": {
         const isReviewer = name === "reviewer_start";
         const isResearcher = name === "researcher_start";
-        const input = z.object(toolDefinitions[name].shape).parse(args);
+        const input = isResearcher
+          ? z.object(toolDefinitions.researcher_start.shape).parse(args)
+          : z.object(toolDefinitions[name].shape).strict().parse(args);
         const review = isReviewer
           ? z.object(toolDefinitions.reviewer_start.shape).parse(args)
           : undefined;
@@ -5310,31 +5375,25 @@ export class Workspace {
             throw new Error(
               "Delegation cannot change the tree execution environment",
             );
-          let project = (await this.projects(environmentId(a.project))).find(
-            (p) => p.alias === requested.alias,
-          );
-          if (!project) throw new Error("Registered project not found");
+          const registered = (
+            await this.projects(environmentId(a.project))
+          ).find((p) => p.alias === requested.alias);
+          if (!registered) throw new Error("Registered project not found");
+          let project: Project = registered;
           if (
             environmentId(a.project) !== "local" &&
             project.environment?.target !== a.project.environment?.target
           )
             throw new Error("Original project execution target is unavailable");
-          if ("worktree" in input && input.worktree !== undefined) {
-            const resolved = await this.resolveWorktree(
-              a.project,
-              input.worktree,
-              true,
+          if (
+            !isReviewer &&
+            !isResearcher &&
+            project.worktree &&
+            !("branch" in input && input.branch)
+          )
+            throw new Error(
+              "A branch is required for this worktree-enabled project",
             );
-            if (resolved.project !== project.alias)
-              throw new Error(
-                "Worktree does not belong to the selected registered project",
-              );
-            project = {
-              ...project,
-              path: resolved.worktree,
-              environment: a.project.environment,
-            };
-          }
           // Members always resolve the instance's current preset, never the Orc's creation defaults.
           const preset = await resolveMemberPreset(
             this.options.memberPresets?.directory,
@@ -5416,9 +5475,92 @@ export class Workspace {
             throw new Error(
               "Message is too long, including the assignment target",
             );
-          this.store.track(w, true);
-          this.state.agents.push(w);
-          this.save();
+          const admissionKey = await this.projectAdmissionKey(project);
+          await this.serialize(admissionKey, async () => {
+            await this.assertAdmissionIdentity(project, admissionKey);
+            if ("branch" in input && input.branch !== undefined) {
+              const selectedProject = project;
+              let competing =
+                !isReviewer &&
+                !project.worktree &&
+                this.state.agents.some(
+                  (member) =>
+                    member.id !== a.id &&
+                    !member.closed &&
+                    (this.sameProjectDirectory(
+                      selectedProject,
+                      member.project.path,
+                      environmentId(member.project),
+                      member.project.environment?.target,
+                    ) ||
+                      (environmentId(member.project) ===
+                        environmentId(selectedProject) &&
+                        (environmentId(selectedProject) === "local" ||
+                          member.project.environment?.target ===
+                            selectedProject.environment?.target) &&
+                        member.project.alias === selectedProject.alias &&
+                        !member.project.worktree)),
+                );
+              if (!this.options.environments)
+                throw new Error(
+                  "Branch checkout is unavailable; check og on the project device",
+                );
+              if (
+                !isReviewer &&
+                !project.worktree &&
+                environmentId(project) !== "local"
+              ) {
+                const members = this.state.agents.filter(
+                  (member) =>
+                    member.id !== a.id &&
+                    !member.closed &&
+                    environmentId(member.project) === environmentId(project) &&
+                    member.project.environment?.target ===
+                      project.environment?.target,
+                );
+                const roots =
+                  await this.options.environments.directoryIdentities(
+                    project.environment!,
+                    [
+                      project.path,
+                      ...members.map((member) => member.project.path),
+                    ],
+                  );
+                if (
+                  !roots[0] ||
+                  `project-admission:${projectDirectoryKey({ ...project, path: roots[0] })}` !==
+                    admissionKey
+                )
+                  throw new Error(
+                    "Registered project directory changed during admission",
+                  );
+                competing = roots.slice(1).includes(roots[0]);
+              }
+              let checkout;
+              try {
+                checkout = await this.options.environments.checkout(
+                  project,
+                  input.branch,
+                  !isReviewer && !competing ? "prepare" : "resolve",
+                );
+              } catch (error) {
+                if (competing)
+                  throw new Error(
+                    "Cannot switch the registered checkout while another active Grove member uses it; resolve the requested branch before retrying.",
+                  );
+                throw error;
+              }
+              project = {
+                ...project,
+                path: checkout.path,
+                environment: a.project.environment,
+              };
+              w.project = project;
+            }
+            this.store.track(w, true);
+            this.state.agents.push(w);
+            this.save();
+          });
           try {
             await this.handle(w);
           } catch (error) {

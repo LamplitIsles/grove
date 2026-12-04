@@ -53,6 +53,12 @@ test("a real stdio MCP client discovers role tools and delegates through the aut
     return client;
   }
   try {
+    const web = [
+      "web_fetch_structured",
+      "web_links",
+      "web_docs_resolve",
+      "web_docs_fetch",
+    ];
     const orc = await app.createOrc("alpha");
     const client = await connect(runtime.agents.get(orc.id)!.token);
     expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
@@ -72,7 +78,26 @@ test("a real stdio MCP client discovers role tools and delegates through the aut
       "reviewer_read",
       "reviewer_send",
       "reviewer_close",
+      ...web,
     ]);
+    const beforeLegacy = runtime.agents.size;
+    for (const name of ["worker_start", "reviewer_start"] as const) {
+      const rejected = await client.callTool({
+        name,
+        arguments: {
+          project: "beta",
+          title: "Legacy",
+          spec: "#169",
+          message: "Work",
+          worktree: "/wrong",
+          ...(name === "reviewer_start"
+            ? { profile: "standards", fixedPoint: "base", reviewedHead: "head" }
+            : {}),
+        },
+      });
+      expect(rejected.isError).toBe(true);
+    }
+    expect(runtime.agents.size).toBe(beforeLegacy);
     const result = await client.callTool({
       name: "worker_start",
       arguments: {
@@ -89,6 +114,7 @@ test("a real stdio MCP client discovers role tools and delegates through the aut
     const workerClient = await connect(runtime.agents.get(worker.id)!.token);
     expect((await workerClient.listTools()).tools.map((t) => t.name)).toEqual([
       "worker_report",
+      ...web,
     ]);
     const report = await workerClient.callTool({
       name: "worker_report",
@@ -116,7 +142,7 @@ test("a real stdio MCP client discovers role tools and delegates through the aut
     );
     expect(
       (await researcherClient.listTools()).tools.map((t) => t.name),
-    ).toEqual(["researcher_report"]);
+    ).toEqual(["researcher_report", ...web]);
     const evidence = await researcherClient.callTool({
       name: "researcher_report",
       arguments: {
@@ -160,7 +186,7 @@ test("a real stdio MCP client discovers role tools and delegates through the aut
       runtime.agents.get(reviewer.id)!.token,
     );
     expect((await reviewerClient.listTools()).tools.map((t) => t.name)).toEqual(
-      ["reviewer_report"],
+      ["reviewer_report", ...web],
     );
     const conclusion = await reviewerClient.callTool({
       name: "reviewer_report",

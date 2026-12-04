@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
 import { toolDefinitions } from "./tools";
 
 const origin = process.env.FLICKGROVE_ORIGIN;
@@ -33,7 +34,13 @@ for (const name of identity.tools) {
   const definition = toolDefinitions[name];
   server.registerTool(
     name,
-    { description: definition.description, inputSchema: definition.shape },
+    {
+      description: definition.description,
+      inputSchema:
+        name === "worker_start" || name === "reviewer_start"
+          ? z.object(definition.shape).strict()
+          : z.object(definition.shape),
+    },
     async (args: Record<string, unknown>) => {
       try {
         const result = await bridge("/api/mcp/call", { name, arguments: args });

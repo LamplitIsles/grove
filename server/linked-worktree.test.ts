@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   mkdtemp,
   mkdir,
@@ -10,7 +10,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { Workspace } from "./workspace";
 import {
   ProjectEnvironments,
@@ -21,13 +20,12 @@ import { HostService } from "./hosts";
 import { createHandler } from "./http";
 import { readDirectoryBranch } from "./directory-branches";
 
-const exec = promisify(execFile);
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
-async function fixture(candidate?: string) {
+async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "grove-worktree-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const project = join(root, "registered"),
@@ -94,9 +92,20 @@ async function fixture(candidate?: string) {
   const config = join(root, "config.toml");
   await writeFile(config, "");
   let calls = 0;
-  const command: ProjectReadCommand = async (_program, args, options) => {
+  const command: ProjectReadCommand = async (_program, args) => {
     calls++;
-    if (candidate) return exec(candidate, args, { ...options, env });
+    if (args[1] === "checkout-open" || args[1] === "checkout-resolve") {
+      if (args[2] !== "test" || args[3] !== "feature")
+        throw new Error("not ready");
+      return {
+        stdout: JSON.stringify({
+          project: "test",
+          branch: "feature",
+          path: linked,
+        }),
+        stderr: "",
+      };
+    }
     const input = await realpath(args[2]);
     if (input !== linked && !input.startsWith(linked + "/"))
       throw new Error("not linked");
@@ -116,7 +125,7 @@ async function fixture(candidate?: string) {
     runtime,
     environments,
     projects: async () => [
-      { alias: "test", name: "Test", path: project },
+      { alias: "test", name: "Test", path: project, worktree: true },
       { alias: "other", name: "Other", path: other },
     ],
     reviewerSnapshot: async () => ({ prompt: "owned" }),
@@ -168,8 +177,8 @@ async function fixture(candidate?: string) {
   };
 }
 
-async function exercise(candidate?: string) {
-  const f = await fixture(candidate);
+async function exercise() {
+  const f = await fixture();
   const start = {
     project: "test",
     title: "Owned",
@@ -183,36 +192,32 @@ async function exercise(candidate?: string) {
   ).toBe(200);
   expect(f.calls).toBeGreaterThan(count);
   expect(f.runtime.agents.size).toBe(before);
-  for (const worktree of [
-    "relative",
-    join(f.linked, "reports"),
-    join(f.root, "missing"),
-    f.clone,
+  for (const args of [
+    {},
+    { branch: "missing" },
+    { worktree: f.linked },
+    { project: "other", branch: "feature" },
   ])
     await expect(
-      f.app.tool(f.token, "worker_start", { ...start, worktree }),
+      f.app.tool(f.token, "worker_start", { ...start, ...args }),
     ).rejects.toThrow();
-  await expect(
-    f.app.tool(f.token, "worker_start", {
-      ...start,
-      project: "other",
-      worktree: f.linked,
-    }),
-  ).rejects.toThrow();
   expect(f.runtime.agents.size).toBe(before);
   const worker = (await f.app.tool(f.token, "worker_start", {
     ...start,
-    worktree: f.alias,
+    branch: "feature",
   })) as { id: string };
   const reviewer = (await f.app.tool(f.token, "reviewer_start", {
     ...start,
-    worktree: f.linked,
+    branch: "feature",
     profile: "standards",
     fixedPoint: "base",
     reviewedHead: "head",
   })) as { id: string };
   const priorPlain = f.calls;
-  const plain = (await f.app.tool(f.token, "worker_start", start)) as {
+  const plain = (await f.app.tool(f.token, "worker_start", {
+    ...start,
+    project: "other",
+  })) as {
     id: string;
   };
   expect(f.calls).toBe(priorPlain);
@@ -221,7 +226,9 @@ async function exercise(candidate?: string) {
       alias: "test",
       path: f.linked,
     });
-  expect(f.runtime.agents.get(plain.id)!.project.path).toBe(f.project);
+  expect(f.runtime.agents.get(plain.id)!.project.path).toBe(
+    join(f.root, "other"),
+  );
   expect(
     await readDirectoryBranch(f.linked, new AbortController().signal),
   ).toBe("feature");
@@ -276,13 +283,6 @@ async function exercise(candidate?: string) {
 
 test("linked worktree delegation and HTTP preview with isolated resolver", () =>
   exercise());
-if (process.env.GROVE_TEST_WORKTREE_OG)
-  test(
-    "actual og candidate accepts isolated linked worktree and rejects independent clone",
-    () => exercise(process.env.GROVE_TEST_WORKTREE_OG),
-    20000,
-  );
-
 test("resolver rejects malformed and noncanonical tool output", async () => {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "grove-worktree-output-")),

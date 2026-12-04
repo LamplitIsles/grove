@@ -12,18 +12,18 @@ Use the execution host's `flickgrove` MCP tools for Worker lifecycle. Discover t
 ## 1. Prepare
 
 1. Follow the [issue tracker instructions](../grove-to-spec/ISSUE-TRACKER.md). Read the identified spec issue, its inline tickets and each linked ticket body. Use the spec directly when it has no tickets. Report an unreadable spec or linked ticket as a blocker. Read repository and host-local instructions.
-2. Resolve the registered Organon alias in the Orc's execution environment. Confirm the checkout selected for this run matches the spec. To use an existing linked worktree, verify its root and project with `og project resolve-worktree <absolute-root>` on that device.
+2. Resolve the registered Organon alias in the Orc's execution environment. Confirm the checkout selected for this run matches the spec. To use a branch checkout, verify the project, branch, and returned directory with `og project checkout-resolve <project> <branch>` on that device.
 3. Inspect tracked and untracked changes. Record pre-existing dirty paths and their initial diff; preserve them. Documentation-only changes, including `CONTEXT.md`, do not block the checkout. Assess other changes for implementation overlap.
 4. Order tickets using the checklist, linked ticket status and `Blocked by:` references. Confirm prerequisites are complete before starting dependent work. Use the spec's acceptance criteria directly when it has no tickets. Record the starting branch and `HEAD` as the fixed review point.
 5. For changed rendered UI, establish the applicable visual and interaction requirements and gather Orc-owned verification evidence.
 
-Use the registered checkout by default. If isolation is necessary and authorized, prepare a linked worktree through the repository's Git tooling and record its ownership and cleanup responsibility. It uses the existing project registration. Work in the selected checkout, with one branch and serial ownership. Preserve pre-existing edits and ask about overlap only when it cannot be resolved within scope.
+Use the registered checkout by default. To prepare a branch, call `checkout_open` with the project and branch. The project configuration selects the checkout mode. Record the selected directory and its cleanup responsibility. Work in the selected checkout, with one branch and serial ownership. Preserve pre-existing edits and ask about overlap only when it cannot be resolved within scope.
 
 ## 2. Implement and dispatch
 
 Orc implements and verifies its own categories. For one-off ops with no PR, self-review the work and evidence, then report the outcome without entering the PR workflow. If the assignment has no Worker-owned work but produces a PR, proceed directly to review. Otherwise choose a serial order and dispatch the Worker for its bounded category. If Orc work must follow Worker work, require a progress report and a pause in repository edits at the handoff; Orc integrates its work, then directs the same Worker to finish its assignment.
 
-Call `worker_start` once with the canonical `project` alias, a useful `title`, the spec reference in `spec`, and the complete bootstrap in `message`. If the selected checkout is linked, pass its absolute root in `worktree`. Startup includes dispatch; no separate prompt is needed. Retain the returned Worker ID and confirmed delivery/state. Inspect `worker_list` and `worker_read` after an error or unknown result before creating or sending anything again; an uncertain response may already have created a Worker or delivered a task. Recover the same Worker when possible.
+Call `worker_start` once with the canonical `project` alias, a useful `title`, the spec reference in `spec`, and the complete bootstrap in `message`. For branch-selected work, pass the same `branch` so the Worker opens the prepared checkout. Startup includes dispatch; no separate prompt is needed. Retain the returned Worker ID and confirmed delivery/state. Inspect `worker_list` and `worker_read` after an error or unknown result before creating or sending anything again; an uncertain response may already have created a Worker or delivered a task. Recover the same Worker when possible.
 
 The bootstrap names the spec URL, assigned inline work and linked ticket URLs and states:
 
@@ -58,7 +58,7 @@ Retain reviewer IDs and conclusions until review is settled; each category owner
 
 A completed run includes one PR and approval-gated merge unless the user limited scope.
 
-For a linked checkout, use its absolute root with `og push --worktree` and as the `worktree` selector for typed PR calls. Run the approved merge from outside the feature directory. Orga can remove that directory and its ignored files after merge, so preserve needed evidence elsewhere before submitting.
+For a linked checkout, use its absolute root with CLI `og push --worktree`. For typed PR calls, select it with `project` and `branch`, and include the explicit PR ID for merge. Run the approved merge from outside the feature directory. Orga can remove that directory and its ignored files after merge, so preserve needed evidence elsewhere before submitting.
 
 1. Push the self-reviewed commit with `og` before creating or updating the PR; use typed Organon `og` tools to find or create it. Include the full spec issue URL and a plain `Closes #<spec issue number>` line in the PR description so merging into the default branch closes the spec issue. Verify the PR head is the self-reviewed commit and its title and description state final behavior and verification. Update the description when scope or evidence changes.
 2. Submit merge through the current typed `og` operation and follow its returned policy, `next_action` and `completion`. Continue already authorized actions without requesting the same approval again. Pending required approval ends the turn; rejection or terminal failure follows the current policy. Merging does not deploy: run and verify a documented deploy step only when deployment is in the authorized scope.

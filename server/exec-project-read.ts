@@ -1,4 +1,4 @@
-// A single connection owns a single bounded read. It is never exposed as a
+// A single connection owns one bounded project operation. It is never exposed as a
 // general-purpose execution API and is never resumed or replayed.
 export async function execProjectRead(
   url: string,
@@ -6,6 +6,7 @@ export async function execProjectRead(
   script: string,
   data: string,
   signal?: AbortSignal,
+  timeout = 15000,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let socket: WebSocket | undefined;
@@ -56,7 +57,7 @@ export async function execProjectRead(
       }
     };
     const abort = () => finish();
-    const timer = setTimeout(abort, 15000);
+    const timer = setTimeout(abort, timeout);
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) return abort();
     try {

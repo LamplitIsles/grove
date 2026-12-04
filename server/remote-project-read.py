@@ -1,4 +1,4 @@
-"""Bounded, read-only operations used by Grove; never an HTTP file proxy."""
+"""Bounded project operations used by Grove; never an HTTP file proxy."""
 import base64
 import json
 import os
@@ -132,6 +132,56 @@ def read(root, target, extensions, max_bytes=MAX_BYTES, expected=None):
 
 def run(request):
     operation = request['operation']
+    if operation in ('checkout-open', 'checkout-resolve'):
+        project, branch = request['project'], request['branch']
+        if any(not isinstance(v, str) or not v or v.startswith('-') or '\0' in v for v in (project, branch)):
+            raise ValueError('Invalid project read')
+        try:
+            result = tool([request['og'], 'project', operation, project, branch], timeout=120 if operation == 'checkout-open' else 8)
+        except FileNotFoundError:
+            return {'error': 'Checkout command unavailable'}
+        if result.returncode:
+            if result.returncode < 0:
+                return {'error': 'Checkout outcome is unknown'}
+            detail = result.stderr.decode('utf-8', errors='replace').lower()
+            if 'initializer failed' in detail:
+                return {'error': 'Checkout initialization failed'}
+            if ('initializer outcome unknown' in detail or
+                ('checkout creation outcome' in detail and 'unknown' in detail) or
+                ('initializer completion' in detail and 'requires inspection' in detail)):
+                return {'error': 'Checkout outcome is unknown'}
+            if 'invalid branch' in detail:
+                return {'error': 'Invalid checkout branch'}
+            if 'uncommitted changes' in detail:
+                return {'error': 'Registered checkout has uncommitted changes'}
+            if 'not ready' in detail:
+                return {'error': 'Checkout is not ready'}
+            return {'error': 'Checkout command failed'}
+        value = json.loads(result.stdout)
+        if (not isinstance(value, dict) or set(value) != {'project', 'branch', 'path'} or
+            value['project'] != project or value['branch'] != branch or
+            not isinstance(value['path'], str) or not os.path.isabs(value['path']) or
+            os.path.normpath(value['path']) != value['path'] or canonical(value['path']) != value['path'] or
+            not os.path.isdir(value['path']) or
+            (not request['worktree'] and canonical(request['registered']) != value['path'])):
+            raise ValueError('Invalid project read')
+        return value
+    if operation == 'canonical-directories':
+        paths = request['paths']
+        if (not isinstance(paths, list) or not paths or len(paths) > 1000 or
+            any(not isinstance(path, str) or not os.path.isabs(path) or '\0' in path for path in paths)):
+            raise ValueError('Invalid project read')
+        roots = []
+        for path in paths:
+            try:
+                root = canonical(path)
+            except FileNotFoundError:
+                roots.append(None)
+                continue
+            if not os.path.isdir(root):
+                raise ValueError('Invalid project read')
+            roots.append(root)
+        return {'paths': roots}
     if operation == 'resolve-worktree':
         return worktree(request['path'], request.get('exact', False))
     if operation == 'projects':

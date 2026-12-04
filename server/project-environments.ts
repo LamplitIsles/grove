@@ -14,6 +14,15 @@ const exec = promisify(execFile);
 const worktreeResult = z
   .object({ project: z.string().min(1), worktree: z.string().min(1) })
   .strict();
+const checkoutResult = z
+  .object({
+    project: z.string().min(1),
+    branch: z.string().min(1),
+    path: z.string().min(1),
+  })
+  .strict();
+class CheckoutRefusal extends Error {}
+type CheckoutMode = "prepare" | "resolve";
 const remoteFields = {
   id: z
     .string()
@@ -80,6 +89,13 @@ const readErrors = new Set([
   "File is outside the session and registered project directories",
   "Could not read project branch",
   "Unsupported project read",
+  "Checkout outcome is unknown",
+  "Checkout initialization failed",
+  "Checkout is not ready",
+  "Checkout command failed",
+  "Checkout command unavailable",
+  "Invalid checkout branch",
+  "Registered checkout has uncommitted changes",
   "Invalid project read",
   "Project file or tool is unavailable; check the device and retry",
   "Project catalogue is unavailable. Check og and its project registration on this device.",
@@ -426,6 +442,150 @@ export class ProjectEnvironments {
       throw new Error(error);
     }
   }
+  async directoryIdentities(binding: ProjectEnvironment, paths: string[]) {
+    if (!paths.length) return [];
+    try {
+      const value = z
+        .object({ paths: z.array(z.string().nullable()) })
+        .strict()
+        .parse(
+          await this.operation(binding, {
+            operation: "canonical-directories",
+            paths,
+          }),
+        );
+      if (
+        value.paths.length !== paths.length ||
+        value.paths[0] === null ||
+        value.paths.some(
+          (path) =>
+            path !== null && (!isAbsolute(path) || resolve(path) !== path),
+        )
+      )
+        throw new Error();
+      return value.paths;
+    } catch {
+      throw new Error(
+        "Cannot verify project directories on the original device; check the device and directories before retrying.",
+      );
+    }
+  }
+  async checkout(project: Project, branch: string, mode: CheckoutMode) {
+    const prepare = mode === "prepare";
+    const prefix = `Cannot ${prepare ? "prepare" : "resolve"} branch checkout on the original project device.`;
+    if (
+      [project.alias, branch].some(
+        (v) => !v || v.startsWith("-") || v.includes("\0"),
+      )
+    )
+      throw new Error(`${prefix} Invalid checkout branch or project.`);
+    let dispatched = false,
+      responseReceived = false;
+    try {
+      let value: z.infer<typeof checkoutResult>;
+      if (project.environment && project.environment.id !== "local") {
+        value = checkoutResult.parse(
+          await this.runOperation(
+            project.environment,
+            {
+              operation: prepare ? "checkout-open" : "checkout-resolve",
+              project: project.alias,
+              branch,
+              registered: project.path,
+              worktree: !!project.worktree,
+            },
+            undefined,
+            () => {
+              dispatched = true;
+            },
+          ),
+        );
+      } else {
+        dispatched = true;
+        const result = await this.command(
+          "og",
+          [
+            "project",
+            prepare ? "checkout-open" : "checkout-resolve",
+            project.alias,
+            branch,
+          ],
+          {
+            timeout: prepare ? 120000 : 8000,
+            maxBuffer: 512 * 1024,
+            killSignal: "SIGKILL",
+          },
+        );
+        responseReceived = true;
+        value = checkoutResult.parse(JSON.parse(result.stdout));
+        if (
+          !isAbsolute(value.path) ||
+          resolve(value.path) !== value.path ||
+          (await realpath(value.path)) !== value.path ||
+          !(await stat(value.path)).isDirectory() ||
+          (!project.worktree && (await realpath(project.path)) !== value.path)
+        )
+          throw new Error();
+      }
+      if (
+        value.project !== project.alias ||
+        value.branch !== branch ||
+        !isAbsolute(value.path) ||
+        resolve(value.path) !== value.path
+      )
+        throw new Error();
+      return value;
+    } catch (cause) {
+      if (!prepare)
+        throw new Error(`${prefix} Check the branch and checkout readiness.`);
+      if (cause instanceof CheckoutRefusal)
+        throw new Error(`${prefix} ${cause.message}.`);
+      if (
+        project.environment?.id === undefined ||
+        project.environment.id === "local"
+      ) {
+        const failure = cause as {
+          code?: unknown;
+          killed?: boolean;
+          signal?: unknown;
+          stderr?: unknown;
+        };
+        if (!responseReceived && failure?.code === "ENOENT")
+          throw new Error(`${prefix} Checkout command unavailable.`);
+        if (
+          !responseReceived &&
+          typeof failure?.code === "number" &&
+          !failure.killed &&
+          !failure.signal
+        ) {
+          const detail = String(failure.stderr ?? "").toLowerCase();
+          if (detail.includes("initializer failed"))
+            throw new Error(`${prefix} Checkout initialization failed.`);
+          if (
+            detail.includes("initializer outcome unknown") ||
+            (detail.includes("checkout creation outcome") &&
+              detail.includes("unknown")) ||
+            (detail.includes("initializer completion") &&
+              detail.includes("requires inspection"))
+          )
+            throw new Error(
+              `${prefix} Preparation outcome is unknown; inspect the checkout and initialization before retrying.`,
+            );
+          const reason = detail.includes("invalid branch")
+            ? "Invalid checkout branch"
+            : detail.includes("uncommitted changes")
+              ? "Registered checkout has uncommitted changes"
+              : "Checkout command failed";
+          throw new Error(`${prefix} ${reason}.`);
+        }
+      }
+      if (dispatched)
+        throw new Error(
+          `${prefix} Preparation outcome is unknown; inspect the checkout and initialization before retrying.`,
+        );
+      throw new Error(`${prefix} Check the project device and configuration.`);
+    }
+  }
   async projects(id = "local"): Promise<Project[]> {
     const environment = await this.binding(id);
     if (id === "local")
@@ -448,6 +608,7 @@ export class ProjectEnvironments {
               ),
             remote: z.string().optional(),
             archived: z.boolean().optional(),
+            worktree: z.boolean().optional(),
           }),
         ),
       })
@@ -466,6 +627,18 @@ export class ProjectEnvironments {
     payload: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<any> {
+    if (payload.operation === "checkout-open")
+      throw new Error(
+        "Checkout preparation is available only during Worker admission",
+      );
+    return this.runOperation(binding, payload, signal);
+  }
+  private async runOperation(
+    binding: ProjectEnvironment,
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+    onDispatch?: () => void,
+  ): Promise<any> {
     const entry = (await this.configured()).find((e) => e.id === binding.id);
     if (!entry) throw new Error("Remote execution environment is unavailable");
     const wss = "transport" in entry ? await this.wss(entry) : undefined;
@@ -480,12 +653,14 @@ export class ProjectEnvironments {
     const data = Buffer.from(
       JSON.stringify({ ...payload, og: entry.og, execGroup: !!wss }),
     ).toString("base64");
+    const timeout = payload.operation === "checkout-open" ? 130000 : 15000;
     try {
       // A detached native session may retain its child after a broken socket.
       // Bound the remote lifetime even when terminate cannot reach the server.
       const boundedScript =
-        "import signal,sys\nsignal.signal(signal.SIGALRM, lambda *_: sys.exit(1))\nsignal.alarm(15)\n" +
+        `import signal,sys\nsignal.signal(signal.SIGALRM, lambda *_: sys.exit(1))\nsignal.alarm(${Math.ceil(timeout / 1000)})\n` +
         script;
+      onDispatch?.();
       const stdout =
         "transport" in entry
           ? await execProjectRead(
@@ -494,6 +669,7 @@ export class ProjectEnvironments {
               boundedScript,
               data,
               signal,
+              timeout,
             ).catch(() => {
               throw Object.assign(
                 new Error("Remote project transport failed"),
@@ -516,7 +692,7 @@ export class ProjectEnvironments {
                 ],
                 {
                   signal,
-                  timeout: 15000,
+                  timeout,
                   killSignal: "SIGKILL",
                   maxBuffer: 29 * 1024 * 1024,
                 },
@@ -530,6 +706,19 @@ export class ProjectEnvironments {
           `${binding.name}: the project device returned invalid structured output. Check its tools and retry.`,
         );
       }
+      if (
+        value?.error &&
+        payload.operation === "checkout-open" &&
+        [
+          "Checkout initialization failed",
+          "Checkout is not ready",
+          "Checkout command failed",
+          "Checkout command unavailable",
+          "Invalid checkout branch",
+          "Registered checkout has uncommitted changes",
+        ].includes(value.error)
+      )
+        throw new CheckoutRefusal(value.error);
       if (value?.error)
         throw new Error(
           readErrors.has(value.error)

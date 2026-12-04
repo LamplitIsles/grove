@@ -87,6 +87,9 @@ printf '%s' '${JSON.stringify({
   let host = "owned-mac.test",
     hostKey = "OWNED_TEST_KEY",
     unavailable = false,
+    checkoutTransportFailure = false,
+    checkoutGate: (() => Promise<void>) | undefined,
+    identityBatchFault: "invalid" | "transport" | "unreadable" | undefined,
     remoteCalls = 0;
   const commands: Array<{ program: string; args: string[]; options: unknown }> =
     [];
@@ -111,13 +114,41 @@ printf '%s' '${JSON.stringify({
     const original = args.at(-1)!;
     const encoded = / '([^']+)'$/.exec(original)![1];
     const request = JSON.parse(Buffer.from(encoded, "base64").toString());
-    for (const key of ["target", "root", "path"])
+    if (checkoutTransportFailure && request.operation === "checkout-open")
+      throw Object.assign(new Error("private transport detail"), { code: 255 });
+    if (checkoutGate && request.operation === "checkout-open")
+      await checkoutGate();
+    if (
+      identityBatchFault &&
+      request.operation === "canonical-directories" &&
+      request.paths.length > 1
+    ) {
+      if (identityBatchFault === "transport")
+        throw Object.assign(new Error("private identity transport"), {
+          code: 255,
+        });
+      if (identityBatchFault === "unreadable")
+        return {
+          stdout: JSON.stringify({
+            error:
+              "Project file or tool is unavailable; check the device and retry",
+          }),
+          stderr: "",
+        };
+      return {
+        stdout: JSON.stringify({ paths: [request.paths[0], 42] }),
+        stderr: "",
+      };
+    }
+    for (const key of ["target", "root", "path", "registered"])
       if (typeof request[key] === "string")
         request[key] = request[key].replace(local, mac);
     if (request.allowed)
       request.allowed = request.allowed.map((p: string) =>
         p.replace(local, mac),
       );
+    if (request.paths)
+      request.paths = request.paths.map((p: string) => p.replace(local, mac));
     const script =
       original.slice(0, original.length - encoded.length - 1) +
       Buffer.from(JSON.stringify(request)).toString("base64") +
@@ -197,6 +228,13 @@ printf '%s' '${JSON.stringify({
     retarget: () => (host = "other-device.test"),
     rotateKey: () => (hostKey = "OTHER_TEST_KEY"),
     disconnect: () => (unavailable = true),
+    setCheckoutTransportFailure: (value: boolean) =>
+      (checkoutTransportFailure = value),
+    setCheckoutGate: (gate: (() => Promise<void>) | undefined) =>
+      (checkoutGate = gate),
+    setIdentityBatchFault: (
+      fault: "invalid" | "transport" | "unreadable" | undefined,
+    ) => (identityBatchFault = fault),
     get remoteCalls() {
       return remoteCalls;
     },
@@ -734,6 +772,13 @@ test("WSS disconnect notifications preserve native errors and ordinary MCP resul
     chmod(nativeConfig, 0o600),
   );
   const wssBinding = await f.environments.binding("owned-wss");
+  const realIdentities = f.environments.directoryIdentities.bind(
+    f.environments,
+  );
+  f.environments.directoryIdentities = (binding, paths) =>
+    binding.id === "owned-wss"
+      ? Promise.resolve(paths)
+      : realIdentities(binding, paths);
   const control = join(f.root, ".fake-app-server-control.json");
   const runtime = new CodexRuntime({
     cwd: f.root,
@@ -1461,14 +1506,14 @@ test("remote worktree dispatch and preview use the saved device and bounded reso
   const log = join(f.root, "resolver-calls");
   const catalogue = JSON.stringify({
     projects: [
-      { alias: "same", name: "Remote same", path: f.local },
+      { alias: "same", name: "Remote same", path: f.local, worktree: true },
       { alias: "other", name: "Other", path: f.other },
     ],
   });
   const result = JSON.stringify({ project: "same", worktree: linked });
   await writeFile(
     og,
-    `#!/bin/sh\nif [ "$2" = list ]; then printf '%s' '${catalogue}'; exit; fi\nprintf '%s\\n' "$3" >> '${log}'\ncase "$3" in '${linked}'|'${alias}'|'${reports}') printf '%s' '${result}' ;; *) exit 1 ;; esac\n`,
+    `#!/bin/sh\nif [ "$2" = list ]; then printf '%s' '${catalogue}'; exit; fi\nprintf '%s\\n' "$2 $3 $4" >> '${log}'\nif [ "$2" = checkout-open ] || [ "$2" = checkout-resolve ]; then if [ "$3" = same ] && [ "$4" = feature ]; then printf '%s' '${JSON.stringify({ project: "same", branch: "feature", path: linked })}'; else exit 1; fi; exit; fi\ncase "$3" in '${linked}'|'${alias}'|'${reports}') printf '%s' '${result}' ;; *) exit 1 ;; esac\n`,
     { mode: 0o700 },
   );
   const orc = await f.app.createOrc("mac:same", f.settings);
@@ -1503,7 +1548,7 @@ test("remote worktree dispatch and preview use the saved device and bounded reso
   };
   const worker = (await f.app.tool(token, "worker_start", {
     ...start,
-    worktree: alias,
+    branch: "feature",
   })) as { id: string };
   expect(f.runtime.agents.get(worker.id)!.project).toMatchObject({
     alias: "same",
@@ -1512,7 +1557,7 @@ test("remote worktree dispatch and preview use the saved device and bounded reso
   });
   const reviewer = (await f.app.tool(token, "reviewer_start", {
     ...start,
-    worktree: linked,
+    branch: "feature",
     profile: "standards",
     fixedPoint: "base",
     reviewedHead: "head",
@@ -1524,17 +1569,19 @@ test("remote worktree dispatch and preview use the saved device and bounded reso
   });
   const beforeRejected = f.runtime.agents.size;
   await expect(
-    f.app.tool(token, "worker_start", { ...start, worktree: reports }),
-  ).rejects.toThrow("worktree");
+    f.app.tool(token, "worker_start", { ...start, branch: "missing" }),
+  ).rejects.toThrow("Cannot prepare");
   await expect(
     f.app.tool(token, "worker_start", {
       ...start,
       project: "other",
-      worktree: linked,
+      branch: "feature",
     }),
-  ).rejects.toThrow("does not belong");
+  ).rejects.toThrow("Cannot prepare");
   expect(f.runtime.agents.size).toBe(beforeRejected);
   const before = await readFile(log, "utf8");
+  expect(before).toContain("checkout-open same feature");
+  expect(before).toContain("checkout-resolve same feature");
   expect((await grant(orc.id, "reports/existing.md")).status).toBe(200);
   expect(await readFile(log, "utf8")).toBe(before);
   expect((await grant(worker.id, "reports/page.md")).status).toBe(200);
@@ -1543,7 +1590,233 @@ test("remote worktree dispatch and preview use the saved device and bounded reso
   expect((await grant(orc.id, outside)).ok).toBe(false);
   f.retarget();
   await expect(
-    f.app.tool(token, "worker_start", { ...start, worktree: linked }),
+    f.app.tool(token, "worker_start", { ...start, branch: "feature" }),
   ).rejects.toThrow(/target changed/);
   expect((await preview(new Request(url), [origin]))!.ok).toBe(false);
+});
+
+test("remote aliases of one physical checkout share admission and cannot switch beneath a member", async () => {
+  const f = await fixture();
+  const aliasPath = join(f.root, "same-symlink"),
+    og = join(f.root, "fixture-og"),
+    log = join(f.root, "checkout-log"),
+    branch = join(f.root, "checkout-branch"),
+    linked = join(f.root, "removed-linked"),
+    spare = join(f.root, "spare"),
+    fresh = join(f.root, "fresh");
+  await symlink(f.mac, aliasPath);
+  for (const path of [linked, spare, fresh]) await mkdir(path);
+  const catalogue = JSON.stringify({
+    projects: [
+      {
+        alias: "same",
+        name: "Same",
+        path: f.mac,
+        remote: "https://example.invalid/a/one",
+      },
+      {
+        alias: "alias",
+        name: "Alias",
+        path: aliasPath,
+        remote: "https://example.invalid/b/two",
+      },
+      {
+        alias: "other",
+        name: "Other",
+        path: f.other,
+        remote: "https://example.invalid/c/three",
+        worktree: true,
+      },
+      { alias: "spare", name: "Spare", path: spare },
+      { alias: "fresh", name: "Fresh", path: fresh },
+    ],
+  });
+  await writeFile(
+    og,
+    `#!/bin/sh
+if [ "$2" = list ]; then printf '%s' '${catalogue}'; exit 0; fi
+printf '%s %s %s\n' "$2" "$3" "$4" >> '${log}'
+if [ "$2" = checkout-open ]; then printf '%s' "$4" > '${branch}'; fi
+if [ "$2" = checkout-resolve ] && [ "$(cat '${branch}' 2>/dev/null)" != "$4" ]; then exit 1; fi
+case "$3" in other) root='${linked}';; spare) root='${spare}';; fresh) root='${fresh}';; *) root='${f.mac}';; esac
+printf '{"project":"%s","branch":"%s","path":"%s"}' "$3" "$4" "$root"
+`,
+    { mode: 0o700 },
+  );
+  const orc = await f.app.createOrc("mac:same", f.settings);
+  const token = f.runtime.agents.get(orc.id)!.token;
+  const saved = await f.app.createOrc("mac:alias", f.settings);
+  await f.app.closeTree(saved.id);
+  const request = {
+    project: "same",
+    title: "Owned",
+    spec: "#169",
+    message: "Work",
+    branch: "one",
+  };
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  f.setCheckoutGate(async () => {
+    entered();
+    await gate;
+  });
+  const firstPending = f.app.tool(token, "worker_start", request);
+  await started;
+  const aliasOrcPending = f.app.createOrc("mac:alias", f.settings);
+  const restorePending = f.app.resumeHistory(
+    `@saved:${saved.id}`,
+    saved.threadId!,
+    false,
+  );
+  const independent = await f.app.createOrc("mac:other", f.settings);
+  expect(f.runtime.agents.has(independent.id)).toBe(true);
+  expect(
+    f.app
+      .snapshot()
+      .agents.map((agent) => agent.id)
+      .sort(),
+  ).toEqual([orc.id, independent.id].sort());
+  release();
+  const first = (await firstPending) as { id: string };
+  const aliasOrc = await aliasOrcPending;
+  expect((await restorePending).id).toBe(saved.id);
+  f.setCheckoutGate(undefined);
+  const aliasToken = f.runtime.agents.get(aliasOrc.id)!.token;
+  const second = (await f.app.tool(aliasToken, "worker_start", {
+    ...request,
+    project: "alias",
+  })) as { id: string };
+  expect(f.runtime.agents.get(first.id)!.project.path).toBe(f.mac);
+  expect(f.runtime.agents.get(second.id)!.project.path).toBe(f.mac);
+  const before = f.runtime.agents.size;
+  await expect(
+    f.app.tool(aliasToken, "worker_start", {
+      ...request,
+      project: "alias",
+      branch: "two",
+    }),
+  ).rejects.toThrow("another active");
+  expect(f.runtime.agents.size).toBe(before);
+  expect(await readFile(log, "utf8")).toBe(
+    "checkout-open same one\ncheckout-resolve alias one\ncheckout-resolve alias two\n",
+  );
+  expect(await readFile(branch, "utf8")).toBe("one");
+  const independentToken = f.runtime.agents.get(independent.id)!.token;
+  const linkedMember = (await f.app.tool(independentToken, "worker_start", {
+    ...request,
+    project: "other",
+    branch: "disposable",
+  })) as { id: string };
+  expect(f.runtime.agents.get(linkedMember.id)!.project.path).toBe(linked);
+  await rm(linked, { recursive: true });
+  const spareMember = (await f.app.tool(aliasToken, "worker_start", {
+    ...request,
+    project: "spare",
+    branch: "three",
+  })) as { id: string };
+  expect(f.runtime.agents.get(spareMember.id)!.project.path).toBe(spare);
+  expect(await readFile(log, "utf8")).toContain("checkout-open spare three");
+  const callsBeforeFailure = await readFile(log, "utf8");
+  for (const fault of ["invalid", "transport", "unreadable"] as const) {
+    f.setIdentityBatchFault(fault);
+    await expect(
+      f.app.tool(aliasToken, "worker_start", {
+        ...request,
+        project: "fresh",
+        branch: "four",
+      }),
+    ).rejects.toThrow("Cannot verify project directories");
+    expect(await readFile(log, "utf8")).toBe(callsBeforeFailure);
+  }
+  f.setIdentityBatchFault(undefined);
+  const notDirectory = join(f.root, "not-a-directory");
+  await writeFile(notDirectory, "fixture");
+  await expect(
+    f.environments.directoryIdentities(f.binding, [
+      spare,
+      join(notDirectory, "child"),
+    ]),
+  ).rejects.toThrow("Cannot verify project directories");
+  await rm(fresh, { recursive: true });
+  await expect(
+    f.app.tool(aliasToken, "worker_start", {
+      ...request,
+      project: "fresh",
+      branch: "four",
+    }),
+  ).rejects.toThrow("Cannot verify project directories");
+  expect(await readFile(log, "utf8")).toBe(callsBeforeFailure);
+});
+
+test("remote known refusal and uncertain open report distinct safe outcomes without launch", async () => {
+  const f = await fixture();
+  const og = join(f.root, "fixture-og");
+  const catalogue = JSON.stringify({
+    projects: [{ alias: "same", name: "Same", path: f.mac, worktree: true }],
+  });
+  const orc = await f.app.createOrc("mac:same", f.settings);
+  const token = f.runtime.agents.get(orc.id)!.token;
+  const request = {
+    project: "same",
+    title: "Owned",
+    spec: "#169",
+    message: "Work",
+    branch: "feature",
+  };
+  const before = f.runtime.agents.size;
+  const writeOg = (body: string) =>
+    writeFile(
+      og,
+      `#!/bin/sh
+if [ "$2" = list ]; then printf '%s' '${catalogue}'; exit 0; fi
+${body}
+`,
+      { mode: 0o700 },
+    );
+  await writeOg(
+    "printf '%s' 'Error: initializer failed at fixture: PRIVATE_SCRIPT_OUTPUT initializer outcome unknown' >&2; exit 1",
+  );
+  const known = await f.app
+    .tool(token, "worker_start", request)
+    .catch((error: Error) => error.message);
+  expect(known).toContain("initialization failed");
+  expect(known).not.toContain("inspect");
+  expect(known).not.toContain("PRIVATE_SCRIPT_OUTPUT");
+  await writeOg(
+    "printf '%s' 'Error: registered checkout has uncommitted changes' >&2; exit 1",
+  );
+  const dirty = await f.app
+    .tool(token, "worker_start", request)
+    .catch((error: Error) => error.message);
+  expect(dirty).toContain("uncommitted changes");
+  expect(dirty).not.toContain("inspect");
+  await writeOg(
+    "printf '%s' 'Error: initializer outcome unknown at fixture' >&2; exit 1",
+  );
+  const uncertain = await f.app
+    .tool(token, "worker_start", request)
+    .catch((error: Error) => error.message);
+  expect(uncertain).toContain("outcome is unknown; inspect");
+  await writeOg("kill -KILL $$");
+  const killed = await f.app
+    .tool(token, "worker_start", request)
+    .catch((error: Error) => error.message);
+  expect(killed).toContain("outcome is unknown; inspect");
+  await writeOg("printf '%s' '{bad-json'; exit 0");
+  const malformed = await f.app
+    .tool(token, "worker_start", request)
+    .catch((error: Error) => error.message);
+  expect(malformed).toContain("outcome is unknown; inspect");
+  f.setCheckoutTransportFailure(true);
+  const lost = await f.app
+    .tool(token, "worker_start", request)
+    .catch((error: Error) => error.message);
+  expect(lost).toContain("outcome is unknown; inspect");
+  expect(lost).not.toContain("private transport detail");
+  expect(f.runtime.agents.size).toBe(before);
 });

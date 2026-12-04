@@ -327,6 +327,7 @@ const agent = z.object({
     name: z.string(),
     path: z.string(),
     owner: z.string().nullable().optional(),
+    worktree: z.boolean().optional(),
     environment: z
       .object({ id, name: z.string(), target: z.string() })
       .optional(),

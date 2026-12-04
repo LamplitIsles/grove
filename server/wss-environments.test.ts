@@ -108,9 +108,18 @@ test("WSS worktree lookup dispatches the fixed operation to the captured target"
           requests.push(payload);
           send({ id: 2, result: { processId: "read" } });
           const output =
-            payload.path === "/linked"
-              ? { project: "test", worktree: "/linked" }
-              : { error: "Invalid project read" };
+            payload.operation === "canonical-directories"
+              ? {
+                  paths: payload.paths.map((path: string) =>
+                    path === "/gone" ? null : path,
+                  ),
+                }
+              : payload.operation === "checkout-open" ||
+                  payload.operation === "checkout-resolve"
+                ? { project: "test", branch: "feature", path: "/linked" }
+                : payload.path === "/linked"
+                  ? { project: "test", worktree: "/linked" }
+                  : { error: "Invalid project read" };
           send({
             method: "process/output",
             params: {
@@ -150,6 +159,59 @@ test("WSS worktree lookup dispatches the fixed operation to the captured target"
       },
     ]);
     await expect(
+      environments.operation(binding, {
+        operation: "checkout-open",
+        project: "test",
+        branch: "feature",
+      }),
+    ).rejects.toThrow("only during Worker admission");
+    const project = {
+      alias: "test",
+      name: "Test",
+      path: "/registered",
+      worktree: true,
+      environment: binding,
+    };
+    expect(await environments.checkout(project, "feature", "prepare")).toEqual({
+      project: "test",
+      branch: "feature",
+      path: "/linked",
+    });
+    expect(await environments.checkout(project, "feature", "resolve")).toEqual({
+      project: "test",
+      branch: "feature",
+      path: "/linked",
+    });
+    expect(requests.slice(1)).toEqual(
+      ["checkout-open", "checkout-resolve"].map((operation) => ({
+        operation,
+        project: "test",
+        branch: "feature",
+        registered: "/registered",
+        worktree: true,
+        og: "/owned/og",
+        execGroup: true,
+      })),
+    );
+    expect(
+      await environments.directoryIdentities(binding, [
+        "/registered",
+        "/linked",
+      ]),
+    ).toEqual(["/registered", "/linked"]);
+    expect(requests.at(-1)).toEqual({
+      operation: "canonical-directories",
+      paths: ["/registered", "/linked"],
+      og: "/owned/og",
+      execGroup: true,
+    });
+    expect(
+      await environments.directoryIdentities(binding, ["/registered", "/gone"]),
+    ).toEqual(["/registered", null]);
+    await expect(
+      environments.directoryIdentities(binding, ["/gone"]),
+    ).rejects.toThrow("Cannot verify project directories");
+    await expect(
       environments.resolveWorktree(binding, "/missing", true),
     ).rejects.toThrow("Cannot verify worktree");
     await writeFile(
@@ -159,7 +221,7 @@ test("WSS worktree lookup dispatches the fixed operation to the captured target"
     await expect(
       environments.resolveWorktree(binding, "/linked", true),
     ).rejects.toThrow("Cannot verify worktree");
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(7);
   } finally {
     globalThis.WebSocket = original;
     await rm(root, { recursive: true, force: true });
