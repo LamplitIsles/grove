@@ -82,7 +82,11 @@ test("shutdown records terminal evidence from same-turn native inspection", asyn
       release();
     };
     await app.prepareShutdown();
-    expect(await inspection).toMatchObject({ reason: "ready" });
+    expect(await inspection).toMatchObject({
+      admission: "accepted",
+      reason: "session_busy",
+      canContinue: false,
+    });
     const entries = info.mock.calls
       .map((call) => call[0] as { event?: string; status?: string })
       .filter((row) => row?.event === "shutdown.turn_wait");
@@ -112,6 +116,7 @@ test("unknown and read failure remain unknown; accepted receipt and terminal pro
     reason: "admission_unknown",
     delivery: { status: "uncertain" },
   });
+  expect(app.detail(agent.id).canContinueFollowUps).toBe(false);
   runtime.inspectOverride = async () => {
     throw new Error("fixture unavailable");
   };
@@ -145,6 +150,7 @@ test("unknown and read failure remain unknown; accepted receipt and terminal pro
     reason: "ready",
   });
   expect(app.detail(agent.id).followUpPaused).toBe(true);
+  expect(app.detail(agent.id).canContinueFollowUps).toBe(true);
   expect(
     runtime.inputs.filter((input) => input.clientId === "unknown"),
   ).toHaveLength(1);
@@ -157,6 +163,37 @@ test("unknown and read failure remain unknown; accepted receipt and terminal pro
   )
     await Bun.sleep(5);
   expect(app.lookupFollowUp(agent.id, "later")?.status).toBe("sent");
+  expect(
+    runtime.inputs.filter((input) => input.clientId === "unknown"),
+  ).toHaveLength(1);
+});
+
+test("an accepted follow-up without a turn ID stays inspectable until its turn is identified", async () => {
+  const { app, runtime, agent } = await fixture();
+  runtime.inspectOverride = async () => ({ accepted: true, settled: false });
+  expect(await app.inspectFollowUp(agent.id, "unknown")).toMatchObject({
+    admission: "accepted",
+    reason: "turn_unconfirmed",
+  });
+  expect(app.detail(agent.id).followUps?.map((d) => d.id)).toContain("unknown");
+  expect(
+    app.store.byId(agent.id)!.deliveries.find((d) => d.id === "unknown")
+      ?.followUpEvidence,
+  ).toEqual({});
+  expect(app.detail(agent.id).canContinueFollowUps).toBe(false);
+  runtime.emit(agent.id, {
+    type: "item",
+    turnId: "native-turn",
+    item: {
+      type: "userMessage",
+      id: "native-input",
+      clientId: "unknown",
+      text: "inspect me",
+    },
+  });
+  expect(
+    app.detail(agent.id).followUps?.find((d) => d.id === "unknown")?.turnId,
+  ).toBe("native-turn");
   expect(
     runtime.inputs.filter((input) => input.clientId === "unknown"),
   ).toHaveLength(1);
@@ -179,6 +216,7 @@ test("native events during inspection invalidate the observation and never relea
   const inspecting = app.inspectFollowUp(agent.id, "unknown");
   await started;
   runtime.emit(agent.id, { type: "working", turnId: "new-turn" });
+  expect(app.detail(agent.id).canContinueFollowUps).toBe(false);
   release();
   expect(await inspecting).toMatchObject({
     admission: "unknown",

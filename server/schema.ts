@@ -40,7 +40,7 @@ export type DeliveryContext = Pick<
   | "reviewTarget"
   | "researchQuestion"
 > &
-  Pick<RuntimeDelivery, "steerEvidence">;
+  Pick<RuntimeDelivery, "steerEvidence" | "followUpEvidence">;
 const json = <T>(name: string) => text(name, { mode: "json" }).$type<T>();
 // Better Auth's SQLite adapter owns the encoding of its DATE columns.
 const authDate = customType<{ data: string }>({ dataType: () => "date" });

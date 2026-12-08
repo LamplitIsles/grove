@@ -62,6 +62,8 @@ export type RuntimeEvent = { threadId?: string; replayed?: boolean } & (
   | { type: "environment-disconnected"; error: string }
 );
 export interface RuntimeDelivery extends Delivery {
+  /** Accepted follow-up; turn and terminal are added when positively identified. */
+  followUpEvidence?: { turnId?: string; terminalObserved?: true };
   /** Original steer target and observed terminal, not an admission receipt. */
   steerEvidence?: {
     attemptId: string;

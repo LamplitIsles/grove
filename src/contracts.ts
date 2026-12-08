@@ -256,6 +256,8 @@ export interface Agent {
   recoveryCount?: number;
 }
 export interface Detail extends Agent {
+  /** Whether the server's current session and queue state allow Continue. */
+  canContinueFollowUps?: boolean;
   messages: Message[];
   deliveries: Delivery[];
   followUps?: Delivery[];

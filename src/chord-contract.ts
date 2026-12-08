@@ -423,6 +423,7 @@ export const followUpInspectionSchema = z.object({
 });
 export type FollowUpInspection = z.infer<typeof followUpInspectionSchema>;
 export const detailSchema = agent.extend({
+  canContinueFollowUps: z.boolean(),
   followUps: z.array(deliverySchema).optional(),
   messages: z.array(
     z.object({

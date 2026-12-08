@@ -51,6 +51,7 @@ const deliveryKeys = [
   "admissionAt",
   "attemptId",
   "steerEvidence",
+  "followUpEvidence",
   "images",
   "files",
   "answers",
@@ -587,6 +588,7 @@ export class WorkspaceStore {
             "reviewTarget",
             "researchQuestion",
             "steerEvidence",
+            "followUpEvidence",
           ]),
         };
         tx.insert(s.deliveries)

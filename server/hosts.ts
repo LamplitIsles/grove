@@ -104,6 +104,7 @@ function qualified<T extends Agent>(host: Host, a: T): T {
           : undefined,
       })),
       followUps: detail.followUps,
+      canContinueFollowUps: detail.canContinueFollowUps,
     } as unknown as T;
   }
   return publicAgent as T;

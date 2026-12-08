@@ -5,6 +5,8 @@ import { join } from "node:path";
 import sharp from "sharp";
 import { Database } from "bun:sqlite";
 import { Workspace } from "./workspace";
+import { WorkspaceStore } from "./workspace-store";
+import type { ProjectEnvironments } from "./project-environments";
 import { FakeRuntime, fixtureProjects } from "./testing";
 import { DeliveryRejected, StaleTurn } from "./runtime";
 import { HostService } from "./hosts";
@@ -15,7 +17,12 @@ const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const dispose of cleanup.splice(0).reverse()) dispose();
 });
-function fixture(backend: "codex" | "pi" = "codex") {
+const remoteEnvironment = {
+  id: "fixture-remote",
+  name: "Fixture remote",
+  target: "fixture-target",
+};
+function fixture(backend: "codex" | "pi" = "codex", remote = false) {
   const directory = mkdtempSync(join(tmpdir(), "grove-follow-up-test-"));
   const runtime = new FakeRuntime();
   if (backend === "pi")
@@ -31,7 +38,26 @@ function fixture(backend: "codex" | "pi" = "codex") {
         fastTier: null,
       },
     ];
-  const options = { directory, runtime, projects: async () => fixtureProjects };
+  const registeredEnvironments = new Map([
+    [remoteEnvironment.id, remoteEnvironment],
+  ]);
+  const environments = {
+    assert: async (environment?: typeof remoteEnvironment) => {
+      if (
+        environment &&
+        registeredEnvironments.get(environment.id)?.target !==
+          environment.target
+      )
+        throw new Error("Unregistered fixture environment");
+    },
+    branch: async () => null,
+  } as unknown as ProjectEnvironments;
+  const options = {
+    directory,
+    runtime,
+    projects: async () => fixtureProjects,
+    ...(remote ? { environments } : {}),
+  };
   let app = new Workspace(options);
   cleanup.push(
     () => rmSync(directory, { recursive: true, force: true }),
@@ -57,6 +83,453 @@ async function until(check: () => boolean) {
   }
   throw new Error("Timed out waiting for follow-up");
 }
+
+test("completed follow-up stays out of the queue after an unrelated report becomes unknown", async () => {
+  const f = fixture();
+  const a = await f.app.createOrc("alpha");
+  await f.app.send(a.id, "start", "start");
+  await f.app.enqueueFollowUp(a.id, "old follow-up", "old");
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: f.app.detail(a.id).turnId!,
+    status: "completed",
+  });
+  await until(() => f.app.lookupFollowUp(a.id, "old")?.status === "sent");
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: f.app.detail(a.id).turnId!,
+    status: "completed",
+  });
+  f.app.dispose();
+  const store = new WorkspaceStore(join(f.directory, "workspace.sqlite"));
+  const saved = store.track(store.byId(a.id)!);
+  saved.followUpPaused = true;
+  // Model the pre-upgrade record, which has a turn ID but no new evidence.
+  saved.deliveries.find((d) => d.id === "old")!.followUpEvidence = undefined;
+  saved.deliveries.push({
+    id: "report",
+    source: "worker",
+    mode: "direct",
+    status: "uncertain",
+    text: "report",
+    questionIds: [],
+    at: Date.now(),
+  });
+  saved.deliveries.push({
+    id: "review",
+    source: "reviewer",
+    mode: "direct",
+    status: "uncertain",
+    text: "review",
+    questionIds: [],
+    at: Date.now(),
+  });
+  saved.deliveries.push({
+    id: "research",
+    source: "researcher",
+    mode: "direct",
+    status: "uncertain",
+    text: "research",
+    questionIds: [],
+    at: Date.now(),
+  });
+  store.flush();
+  store.close();
+  f.restart();
+  await f.app.send(a.id, "new direct input", "direct");
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: f.app.detail(a.id).turnId!,
+    status: "completed",
+  });
+  expect(f.app.detail(a.id).followUps).toEqual([]);
+  expect(f.app.detail(a.id).canContinueFollowUps).toBe(true);
+  expect((await f.app.synchronizeDetail(a.id)).followUps).toEqual([]);
+  f.restart();
+  expect(f.app.detail(a.id).followUps).toEqual([]);
+  expect(f.app.detail(a.id).canContinueFollowUps).toBe(true);
+  await f.app.send(a.id, "another direct input", "direct-next");
+  const nextTurn = f.app.detail(a.id).turnId!;
+  await f.app.enqueueFollowUp(a.id, "new follow-up", "new");
+  expect(f.app.lookupFollowUp(a.id, "new")?.status).toBe("waiting");
+  expect(f.app.detail(a.id).followUpPaused).toBe(false);
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: nextTurn,
+    status: "completed",
+  });
+  await until(() => f.app.lookupFollowUp(a.id, "new")?.status === "sent");
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "old"),
+  ).toHaveLength(1);
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "report"),
+  ).toHaveLength(0);
+  expect(
+    f.runtime.inputs.filter((input) =>
+      ["review", "research"].includes(input.clientId ?? ""),
+    ),
+  ).toHaveLength(0);
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "new"),
+  ).toHaveLength(1);
+  expect(
+    f.app.detail(a.id).deliveries.find((d) => d.id === "report")?.status,
+  ).toBe("uncertain");
+});
+
+test("follow-up terminal proof stays bound to the original turn across restart", async () => {
+  const f = fixture();
+  const a = await f.app.createOrc("alpha");
+  await f.app.send(a.id, "start", "start");
+  await f.app.enqueueFollowUp(a.id, "inspect me", "follow");
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: f.app.detail(a.id).turnId!,
+    status: "completed",
+  });
+  await until(() => f.app.lookupFollowUp(a.id, "follow")?.status === "sent");
+  const ownTurn = f.app.detail(a.id).turnId!;
+  expect(f.app.detail(a.id).canContinueFollowUps).toBe(false);
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: ownTurn,
+    status: "completed",
+    verified: false,
+  });
+  expect(f.app.detail(a.id).followUps?.map((d) => d.id)).toEqual(["follow"]);
+  f.restart();
+  expect(f.app.detail(a.id).canContinueFollowUps).toBe(false);
+  expect(f.app.detail(a.id).followUps?.map((d) => d.id)).toEqual(["follow"]);
+  f.runtime.inspectOverride = async (_id, operationId) => {
+    expect(operationId).toBe("follow");
+    return { accepted: true, settled: true, turnId: ownTurn };
+  };
+  await until(() => f.runtime.listeners.has(a.id));
+  let result = await f.app.inspectFollowUp(a.id, "follow");
+  for (let i = 0; i < 100 && result.reason === "unavailable"; i++) {
+    await Bun.sleep(5);
+    result = await f.app.inspectFollowUp(a.id, "follow");
+  }
+  expect(result.canContinue).toBe(true);
+  expect(f.app.detail(a.id).followUps).toEqual([]);
+  f.restart();
+  expect(f.app.detail(a.id).followUps).toEqual([]);
+  expect(f.app.detail(a.id).canContinueFollowUps).toBe(true);
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "follow"),
+  ).toHaveLength(1);
+});
+
+for (const [device, savedState] of [
+  ["local", "working"],
+  ["local", "stopping"],
+  ["local", "error"],
+  ["remote", "working"],
+  ["remote", "stopping"],
+  ["remote", "error"],
+] as const) {
+  test(`restart preserves the exact legacy ${device} ${savedState} follow-up association without a paused queue`, async () => {
+    const f = fixture("codex", device === "remote");
+    const a = await f.app.createOrc("alpha");
+    await f.app.send(a.id, "start", "start");
+    await f.app.enqueueFollowUp(a.id, "original", "original");
+    f.runtime.emit(a.id, {
+      type: "completed",
+      turnId: f.app.detail(a.id).turnId!,
+      status: "completed",
+    });
+    await until(
+      () => f.app.lookupFollowUp(a.id, "original")?.status === "sent",
+    );
+    const originalTurn = f.app.detail(a.id).turnId!;
+    f.app.dispose();
+    const store = new WorkspaceStore(join(f.directory, "workspace.sqlite"));
+    const saved = store.track(store.byId(a.id)!);
+    saved.state = savedState;
+    if (savedState === "error") {
+      saved.error = "Fixture environment disconnected";
+      saved.execution = { kind: "error", retrying: false };
+    }
+    if (device === "remote")
+      saved.project = { ...saved.project, environment: remoteEnvironment };
+    saved.followUpPaused = false;
+    saved.deliveries.find((d) => d.id === "original")!.followUpEvidence =
+      undefined;
+    if (savedState === "stopping")
+      saved.stop = { turnId: originalTurn, status: "pending" };
+    saved.deliveries.push({
+      id: "historical",
+      mode: "follow_up",
+      source: "user",
+      status: "sent",
+      turnId: "historical-turn",
+      text: "historical",
+      questionIds: [],
+      at: 1,
+    });
+    store.flush();
+    expect(store.byId(a.id)).toMatchObject({
+      state: savedState,
+      turnId: originalTurn,
+      followUpPaused: false,
+    });
+    store.close();
+    const checks: string[] = [];
+    f.runtime.inspectOverride = async (_id, operationId) => {
+      checks.push(operationId);
+      return { accepted: true, settled: false, turnId: originalTurn };
+    };
+    f.restart();
+    expect(f.app.detail(a.id).followUps?.map((d) => d.id)).toEqual([
+      "original",
+    ]);
+    expect(f.app.detail(a.id)).toMatchObject({
+      followUpPaused: false,
+      followUpCount: 0,
+    });
+    expect(f.app.detail(a.id).canContinueFollowUps).toBe(false);
+    const restored = f.app.store.byId(a.id)!;
+    expect(
+      restored.deliveries.find((d) => d.id === "original")?.followUpEvidence,
+    ).toEqual({ turnId: originalTurn });
+    expect(
+      restored.deliveries.find((d) => d.id === "historical")?.followUpEvidence,
+    ).toBeUndefined();
+    await until(() => checks.length > 0);
+    expect(checks).toEqual(["original"]);
+    f.restart();
+    expect(f.app.detail(a.id).followUps?.map((d) => d.id)).toEqual([
+      "original",
+    ]);
+    await f.app.send(a.id, "later direct", "direct-later");
+    const laterTurn = f.app.detail(a.id).turnId!;
+    expect(laterTurn).not.toBe(originalTurn);
+    f.runtime.emit(a.id, {
+      type: "completed",
+      turnId: laterTurn,
+      status: "completed",
+    });
+    expect(f.app.detail(a.id).followUps?.map((d) => d.id)).toEqual([
+      "original",
+    ]);
+    expect(f.app.detail(a.id).canContinueFollowUps).toBe(false);
+    f.runtime.inspectOverride = async (_id, operationId) => {
+      checks.push(operationId);
+      return { accepted: true, settled: true, turnId: originalTurn };
+    };
+    expect(await f.app.inspectFollowUp(a.id, "original")).toMatchObject({
+      admission: "accepted",
+      canContinue: true,
+    });
+    expect(f.app.detail(a.id).followUps).toEqual([]);
+    if (device === "remote") {
+      expect(f.runtime.agents.get(a.id)?.project.environment).toEqual(
+        remoteEnvironment,
+      );
+      expect(f.app.detail(a.id).canContinueFollowUps).toBe(true);
+      await f.app.resumeFollowUps(a.id);
+    }
+    expect(checks.every((id) => id === "original")).toBe(true);
+    expect(
+      f.runtime.inputs.filter((input) => input.clientId === "original"),
+    ).toHaveLength(1);
+    expect(
+      f.runtime.inputs.filter((input) => input.clientId === "historical"),
+    ).toHaveLength(0);
+    expect(
+      f.runtime.inputs.filter((input) => input.clientId === "direct-later"),
+    ).toHaveLength(1);
+  });
+}
+
+for (const outcome of [
+  "verified",
+  "unverified",
+  "superseded",
+  "other-terminal",
+] as const) {
+  test(`follow-up ${outcome} before admission reply retains only matching terminal proof`, async () => {
+    const f = fixture();
+    const a = await f.app.createOrc("alpha");
+    await f.app.send(a.id, "start", "start");
+    await f.app.enqueueFollowUp(a.id, "follow", "follow");
+    f.runtime.sendOverride = async (_id, _text, _turn, startOnly) => {
+      if (!startOnly) throw new Error("unexpected direct send");
+      f.runtime.emit(a.id, { type: "working", turnId: "follow-turn" });
+      if (outcome === "superseded" || outcome === "other-terminal") {
+        f.runtime.emit(a.id, { type: "working", turnId: "other-turn" });
+        if (outcome === "other-terminal")
+          f.runtime.emit(a.id, {
+            type: "completed",
+            turnId: "other-turn",
+            status: "completed",
+          });
+      } else {
+        f.runtime.emit(a.id, {
+          type: "completed",
+          turnId: "follow-turn",
+          status: "completed",
+          verified: outcome === "verified",
+        });
+      }
+      return "follow-turn";
+    };
+    f.runtime.emit(a.id, {
+      type: "completed",
+      turnId: f.app.detail(a.id).turnId!,
+      status: "completed",
+    });
+    await until(() => f.app.lookupFollowUp(a.id, "follow")?.status === "sent");
+    const evidence = f.app.store
+      .byId(a.id)!
+      .deliveries.find((d) => d.id === "follow")!.followUpEvidence;
+    expect(evidence).toEqual({
+      turnId: "follow-turn",
+      ...(outcome === "verified" ? { terminalObserved: true } : {}),
+    });
+    expect(f.app.detail(a.id).followUps?.map((d) => d.id)).toEqual(
+      outcome === "verified" ? [] : ["follow"],
+    );
+  });
+}
+
+test("late admission can associate a verified terminal observed before an unknown reply", async () => {
+  const f = fixture();
+  const a = await f.app.createOrc("alpha");
+  await f.app.send(a.id, "start", "start");
+  await f.app.enqueueFollowUp(a.id, "follow", "follow");
+  f.runtime.sendOverride = async () => {
+    f.runtime.emit(a.id, { type: "working", turnId: "follow-turn" });
+    f.runtime.emit(a.id, {
+      type: "completed",
+      turnId: "follow-turn",
+      status: "completed",
+    });
+    throw new Error("reply lost");
+  };
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: f.app.detail(a.id).turnId!,
+    status: "completed",
+  });
+  await until(
+    () => f.app.lookupFollowUp(a.id, "follow")?.status === "uncertain",
+  );
+  f.runtime.emit(a.id, {
+    type: "item",
+    turnId: "follow-turn",
+    item: {
+      type: "userMessage",
+      id: "native-input",
+      clientId: "follow",
+      text: "follow",
+    },
+  });
+  expect(f.app.lookupFollowUp(a.id, "follow")?.status).toBe("sent");
+  expect(
+    f.app.store.byId(a.id)!.deliveries.find((d) => d.id === "follow")
+      ?.followUpEvidence,
+  ).toEqual({ turnId: "follow-turn", terminalObserved: true });
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "follow"),
+  ).toHaveLength(1);
+});
+
+test("late admission can associate a verified terminal observed after an unknown reply", async () => {
+  const f = fixture();
+  const a = await f.app.createOrc("alpha");
+  await f.app.send(a.id, "start", "start");
+  await f.app.enqueueFollowUp(a.id, "follow", "follow");
+  f.runtime.sendOverride = async () => {
+    throw new Error("reply lost");
+  };
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: f.app.detail(a.id).turnId!,
+    status: "completed",
+  });
+  await until(
+    () => f.app.lookupFollowUp(a.id, "follow")?.status === "uncertain",
+  );
+  f.runtime.emit(a.id, { type: "working", turnId: "follow-turn" });
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: "follow-turn",
+    status: "completed",
+  });
+  f.runtime.emit(a.id, {
+    type: "item",
+    turnId: "follow-turn",
+    item: {
+      type: "userMessage",
+      id: "native-input",
+      clientId: "follow",
+      text: "follow",
+    },
+  });
+  expect(
+    f.app.store.byId(a.id)!.deliveries.find((d) => d.id === "follow")
+      ?.followUpEvidence,
+  ).toEqual({ turnId: "follow-turn", terminalObserved: true });
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "follow"),
+  ).toHaveLength(1);
+});
+
+test("legacy sent rows recover only from native evidence without inventing Processing", async () => {
+  const f = fixture();
+  const a = await f.app.createOrc("alpha");
+  await f.app.send(a.id, "start", "start");
+  await f.app.enqueueFollowUp(a.id, "old", "old");
+  f.runtime.emit(a.id, {
+    type: "completed",
+    turnId: f.app.detail(a.id).turnId!,
+    status: "completed",
+  });
+  await until(() => f.app.lookupFollowUp(a.id, "old")?.status === "sent");
+  f.app.dispose();
+  const store = new WorkspaceStore(join(f.directory, "workspace.sqlite"));
+  const saved = store.track(store.byId(a.id)!);
+  saved.state = "idle";
+  saved.turnId = undefined;
+  saved.turnEnded = false;
+  saved.followUpPaused = true;
+  saved.deliveries.find((d) => d.id === "old")!.followUpEvidence = undefined;
+  saved.deliveries.push({
+    id: "missing",
+    source: "user",
+    mode: "follow_up",
+    status: "sent",
+    text: "earlier",
+    questionIds: [],
+    turnId: "missing-turn",
+    at: 1,
+  });
+  store.flush();
+  store.close();
+  let settled = false;
+  const checks: string[] = [];
+  f.runtime.inspectOverride = async (_id, operationId) => {
+    checks.push(operationId);
+    if (operationId === "old") return { accepted: false, settled: false };
+    return { accepted: true, settled, turnId: "missing-turn" };
+  };
+  f.restart();
+  for (let i = 0; i < 400 && !checks.length; i++) await Bun.sleep(5);
+  expect(checks).toEqual(["old"]);
+  expect(f.app.detail(a.id).followUps).toEqual([]);
+  expect(f.app.detail(a.id).canContinueFollowUps).toBe(false);
+  settled = true;
+  for (let i = 0; i < 1200 && !f.app.detail(a.id).canContinueFollowUps; i++)
+    await Bun.sleep(5);
+  expect(f.app.detail(a.id).canContinueFollowUps).toBe(true);
+  expect(checks).toEqual(["old", "missing"]);
+  expect(f.app.detail(a.id).followUps).toEqual([]);
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "old"),
+  ).toHaveLength(1);
+});
 
 test("subscribed conversations retain inspected follow-up text and images when the native item arrives late", async () => {
   const f = fixture();
@@ -631,6 +1104,11 @@ test("Stop retains queue paused and Close cannot discard it", async () => {
   await app.resumeFollowUps(a.id);
   await until(() => app.lookupFollowUp(a.id, "after")?.status === "sent");
   expect(app.detail(a.id).followUpCount).toBe(0);
+  expect(app.detail(a.id).followUps).toEqual([]);
+  expect(app.detail(a.id).canContinueFollowUps).toBe(false);
+  expect(
+    runtime.inputs.filter((input) => input.clientId === "after"),
+  ).toHaveLength(1);
 });
 
 test("removing the last paused follow-up clears its summary and permits idle close", async () => {

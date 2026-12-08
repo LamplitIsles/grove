@@ -139,17 +139,47 @@ function answeredUnknownAnswer(a: RuntimeAgent, d: RuntimeDelivery) {
 const interruptedWork = "Previous work was interrupted.";
 
 function followUpInspectionCandidate(a: RuntimeAgent) {
-  if (
-    !a.followUpPaused ||
-    a.turnEnded === true ||
-    a.deliveries.some((d) => d.mode === "follow_up" && d.status === "uncertain")
-  )
-    return undefined;
-  for (let i = a.deliveries.length - 1; i >= 0; i--) {
-    const delivery = a.deliveries[i];
-    if (delivery.mode === "follow_up" && delivery.status === "sent")
-      return delivery;
-  }
+  return a.deliveries.find(
+    (d) =>
+      d.mode === "follow_up" &&
+      d.status === "sent" &&
+      !(
+        !a.followUpPaused &&
+        a.state === "working" &&
+        !!a.turnId &&
+        a.turnId === d.turnId
+      ) &&
+      ((d.followUpEvidence &&
+        d.followUpEvidence.turnId === d.turnId &&
+        !d.followUpEvidence.terminalObserved) ||
+        (!d.followUpEvidence && !!a.turnId && d.turnId === a.turnId)),
+  );
+}
+
+function unresolvedQueueDelivery(d: RuntimeDelivery) {
+  return (
+    (d.source === "user" || d.source === "question") &&
+    (["uncertain", "sending", "queued"].includes(d.status) ||
+      (d.mode === "follow_up" && d.status === "failed"))
+  );
+}
+
+function queueCanContinue(a: RuntimeAgent, claimedId?: string) {
+  return (
+    a.role === "orc" &&
+    !a.closed &&
+    ["idle", "error"].includes(a.state) &&
+    !a.turnId &&
+    a.turnEnded === true &&
+    !a.execution?.retrying &&
+    !a.closeRequest &&
+    a.stop?.status !== "pending" &&
+    a.stop?.status !== "unknown" &&
+    !a.deliveries.some(
+      (d) => d.id !== claimedId && unresolvedQueueDelivery(d),
+    ) &&
+    !followUpInspectionCandidate(a)
+  );
 }
 
 type State = {
@@ -160,6 +190,22 @@ type InstanceSessionBlocker = InstanceStatus["sessions"][number];
 export class Workspace {
   private instanceAction = false;
   private shuttingDown = false;
+  private canContinueFollowUps(a: RuntimeAgent, claimedId?: string) {
+    const execution = this.currentExecutions.get(a.id);
+    return (
+      !this.disposed &&
+      !(this.shuttingDown && localCodex(a)) &&
+      !this.stopRequests.has(a.id) &&
+      queueCanContinue(a, claimedId) &&
+      !(
+        execution?.handle === this.handles.get(a.id) &&
+        execution?.threadId === a.threadId &&
+        execution?.view.state === "working"
+      ) &&
+      (this.handles.has(a.id) ||
+        (!!a.threadId && (a.backend === "pi" || localCodex(a))))
+    );
+  }
   private creating = 0;
   private assertInstanceAvailable() {
     if (this.instanceAction)
@@ -411,6 +457,18 @@ export class Workspace {
     );
   }
   private readonly completedTurns = new Set<string>();
+  // Retain terminal events only while a follow-up's native admission is in flight.
+  private readonly followUpAdmissions = new Map<
+    string,
+    {
+      delivery: RuntimeDelivery;
+      verifiedTurns: Set<string>;
+    }
+  >();
+  private pendingFollowUpTerminals = new WeakMap<
+    RuntimeDelivery,
+    Set<string>
+  >();
   // Diagnostics exist only for shutdown waiters; completedTurns also contains
   // superseded and unverified turns and is not itself terminal evidence.
   private readonly shutdownTurnEvidence = new Map<
@@ -494,10 +552,12 @@ export class Workspace {
   }
   // Volatile proof that this process, not a prior Stop, paused this queue.
   private readonly automaticFollowUps = new Map<string, string>();
+  private readonly legacyFollowUpChecked = new Map<string, string>();
   private readonly followUpChecks = new Map<
     string,
     {
       operationId: string;
+      legacy: boolean;
       delay: number;
       timer?: ReturnType<typeof setTimeout>;
     }
@@ -721,6 +781,15 @@ export class Workspace {
           a.state === "stopping" ||
           (a.state === "error" && a.turnId))
       ) {
+        if (a.role === "orc" && a.turnId)
+          for (const d of a.deliveries)
+            if (
+              d.mode === "follow_up" &&
+              d.status === "sent" &&
+              d.turnId === a.turnId &&
+              !d.followUpEvidence
+            )
+              d.followUpEvidence = { turnId: a.turnId };
         a.turnEnded = false;
         a.state = "error";
         a.error = "Backend restarted. Send a message to resume.";
@@ -741,7 +810,7 @@ export class Workspace {
         ((a.turnEnded !== true &&
           !(a.backend === "pi" && a.state === "working")) ||
           a.stop?.status === "unknown" ||
-          a.deliveries.some((d) => d.status === "uncertain"))
+          a.deliveries.some(unresolvedQueueDelivery))
       )
         a.followUpPaused = true;
     }
@@ -884,10 +953,35 @@ export class Workspace {
       : undefined;
     if (!d) return;
     // Re-reading an accepted receipt must retain its later native outcome.
-    if (d.status !== "sent") d.error = undefined;
+    const wasSent = d.status === "sent";
+    if (!wasSent) d.error = undefined;
     d.status = "sent";
     d.steerEvidence = undefined;
     d.turnId = turnId ?? d.turnId;
+    const admission = this.followUpAdmissions.get(a.id);
+    if (
+      d.mode === "follow_up" &&
+      !d.followUpEvidence &&
+      (!wasSent ||
+        admission?.delivery === d ||
+        this.pendingFollowUpTerminals.has(d))
+    )
+      d.followUpEvidence = {};
+    if (
+      d.mode === "follow_up" &&
+      d.turnId &&
+      d.followUpEvidence &&
+      !d.followUpEvidence.turnId
+    )
+      d.followUpEvidence = {
+        turnId: d.turnId,
+        ...((admission?.delivery === d &&
+          admission.verifiedTurns.has(d.turnId)) ||
+        this.pendingFollowUpTerminals.get(d)?.has(d.turnId)
+          ? { terminalObserved: true }
+          : {}),
+      };
+    if (d.turnId) this.pendingFollowUpTerminals.delete(d);
     for (const q of a.questions)
       if (d.questionIds.includes(q.id)) {
         q.state = "answered";
@@ -1220,6 +1314,34 @@ export class Workspace {
           : "unknown",
       );
       this.completedTurns.add(`${a.id}/${event.turnId}`);
+      if (
+        !event.replayed &&
+        event.verified !== false &&
+        ["completed", "failed", "interrupted"].includes(event.status)
+      ) {
+        this.followUpAdmissions.get(a.id)?.verifiedTurns.add(event.turnId);
+        for (const d of a.deliveries) {
+          // An unknown admission may receive a terminal before its receipt.
+          // Keep one observed turn per pending operation, and only use it if
+          // the later receipt identifies that same turn.
+          if (
+            d.mode === "follow_up" &&
+            d.status === "uncertain" &&
+            a.turnId === event.turnId &&
+            !this.pendingFollowUpTerminals.has(d)
+          )
+            this.pendingFollowUpTerminals.set(d, new Set([event.turnId]));
+          if (
+            d.mode === "follow_up" &&
+            d.status === "sent" &&
+            d.turnId === event.turnId
+          )
+            d.followUpEvidence = {
+              turnId: event.turnId,
+              terminalObserved: true,
+            };
+        }
+      }
       if (a.turnId === event.turnId) {
         if (
           localCodex(a) &&
@@ -1267,7 +1389,14 @@ export class Workspace {
         // A different unknown admission may still have started work that this
         // turn's terminal does not describe. A bounded steer is safe only
         // after its own target's live terminal was observed.
-        if (localCodex(a) && a.deliveries.some(uncertainExecution))
+        if (
+          localCodex(a) &&
+          a.deliveries.some(
+            (d) =>
+              (d.source === "user" || d.source === "question") &&
+              uncertainExecution(d),
+          )
+        )
           a.turnEnded = false;
         if (
           a.deliveries.some(
@@ -1627,6 +1756,7 @@ export class Workspace {
     const superseded = this.supersededDeliveries(id, deliveries);
     return {
       ...this.publicAgent(a),
+      canContinueFollowUps: this.canContinueFollowUps(a),
       messages: structuredClone(
         recentWindow(a.messages, a.deliveries, a.questions),
       ),
@@ -2930,6 +3060,9 @@ export class Workspace {
     const messagePosition = a.messages.length;
     let startPrepared = false;
     let sendStarted = false;
+    let followUpAdmission:
+      | { delivery: RuntimeDelivery; verifiedTurns: Set<string> }
+      | undefined;
     try {
       let paths: string[] = [];
       let filePaths: string[] = [];
@@ -2993,12 +3126,8 @@ export class Workspace {
       if (
         startOnly &&
         (a.state !== "idle" ||
-          a.turnId ||
-          a.turnEnded !== true ||
-          a.followUpPaused ||
-          a.closed ||
-          a.closeRequest ||
-          this.disposed)
+          !this.canContinueFollowUps(a, d.id) ||
+          a.followUpPaused)
       )
         throw new DeliveryRejected(
           "Conversation changed before the follow-up started",
@@ -3068,6 +3197,10 @@ export class Workspace {
       let turnId: string;
       try {
         sendStarted = true;
+        if (d.mode === "follow_up") {
+          followUpAdmission = { delivery: d, verifiedTurns: new Set() };
+          this.followUpAdmissions.set(a.id, followUpAdmission);
+        }
         turnId = await send(activeTurn);
       } catch (error) {
         if (!(error instanceof StaleTurn)) throw error;
@@ -3112,6 +3245,15 @@ export class Workspace {
       d.status = "sent";
       d.steerEvidence = undefined;
       d.turnId = turnId;
+      if (d.mode === "follow_up")
+        d.followUpEvidence = {
+          turnId,
+          ...(followUpAdmission?.verifiedTurns.has(turnId) ||
+          (d.followUpEvidence?.turnId === turnId &&
+            d.followUpEvidence.terminalObserved)
+            ? { terminalObserved: true }
+            : {}),
+        };
       this.activity(a);
       for (const q of a.questions)
         if (questionIds.includes(q.id)) {
@@ -3184,6 +3326,7 @@ export class Workspace {
       if (
         startOnly ||
         (d.status === "uncertain" &&
+          (d.source === "user" || d.source === "question") &&
           a.deliveries.some(
             (item) => item.mode === "follow_up" && item.status === "waiting",
           ))
@@ -3206,6 +3349,15 @@ export class Workspace {
         a.turnEnded = true;
       }
       this.save();
+    } finally {
+      if (
+        followUpAdmission &&
+        this.followUpAdmissions.get(a.id) === followUpAdmission
+      ) {
+        if (d.status === "uncertain" && followUpAdmission.verifiedTurns.size)
+          this.pendingFollowUpTerminals.set(d, followUpAdmission.verifiedTurns);
+        this.followUpAdmissions.delete(a.id);
+      }
     }
     this.refreshCurrentExecution(a);
     return this.detail(a.id);
@@ -4331,6 +4483,7 @@ export class Workspace {
         );
       if (
         !a.deliveries.some(pendingFollowUp) &&
+        !a.deliveries.some(unresolvedQueueDelivery) &&
         !followUpInspectionCandidate(a)
       )
         a.followUpPaused = false;
@@ -4350,7 +4503,7 @@ export class Workspace {
       if (
         a.state === "error" ||
         (a.state === "idle" && a.turnEnded !== true) ||
-        a.deliveries.some((d) => d.status === "uncertain")
+        a.deliveries.some(unresolvedQueueDelivery)
       )
         a.followUpPaused = true;
       this.cancelHandoff(id);
@@ -4397,6 +4550,14 @@ export class Workspace {
         throw new Error(
           "Only an unconfirmed or accepted follow-up can be inspected",
         );
+      // Upgrade-era sent records have no durable terminal evidence. A passive
+      // probe can recover the idle boundary from native history, but an
+      // inconclusive probe must not turn an arbitrary old item into Processing.
+      const legacyProbe =
+        automatic &&
+        d.status === "sent" &&
+        !d.followUpEvidence &&
+        (!a.turnId || a.turnId !== d.turnId);
       const result = (
         reason: import("../src/chord-contract").FollowUpInspection["reason"],
         canContinue = false,
@@ -4441,7 +4602,11 @@ export class Workspace {
         return result(
           d.status === "sent" ? "turn_unconfirmed" : "admission_unknown",
         );
+      if (legacyProbe && (!native.settled || !native.turnId))
+        return result("turn_unconfirmed");
       this.confirmNative(a, operationId, native.turnId);
+      if (native.turnId && !d.followUpEvidence)
+        d.followUpEvidence = { turnId: native.turnId };
       // Inspection can prove admission even when the native item notification
       // was missed. Project the retained envelope until that item arrives.
       if (!a.messages.some((message) => message.clientId === operationId))
@@ -4460,6 +4625,7 @@ export class Workspace {
         this.save();
         return result("turn_unconfirmed");
       }
+      d.followUpEvidence = { turnId: native.turnId, terminalObserved: true };
       if (
         (a.turnId && a.turnId !== native.turnId) ||
         a.state === "stopping" ||
@@ -4472,13 +4638,8 @@ export class Workspace {
         return result("session_busy");
       }
       if (
-        a.deliveries.some(
-          (item) =>
-            item.status === "uncertain" ||
-            item.status === "sending" ||
-            item.status === "queued" ||
-            (item.mode === "follow_up" && item.status === "failed"),
-        )
+        a.deliveries.some(unresolvedQueueDelivery) ||
+        followUpInspectionCandidate(a)
       ) {
         this.save();
         return result("other_unresolved");
@@ -4512,7 +4673,9 @@ export class Workspace {
         this.automaticFollowUps.delete(id);
       this.save();
       if (automatic && !a.followUpPaused) this.scheduleFollowUps(id);
-      return result("ready", true);
+      return this.canContinueFollowUps(a)
+        ? result("ready", true)
+        : result("session_busy");
     });
   }
   cancelFollowUp(id: string, operationId: string) {
@@ -4540,44 +4703,23 @@ export class Workspace {
     return this.serialize(id, async () => {
       this.automaticFollowUps.delete(id);
       const a = this.agent(id);
-      const safeBoundary = () =>
-        !(
-          this.disposed ||
-          a.role !== "orc" ||
-          a.closed ||
-          !["idle", "error"].includes(a.state) ||
-          a.turnId ||
-          a.turnEnded !== true ||
-          a.execution?.retrying ||
-          a.stop?.status === "pending" ||
-          a.stop?.status === "unknown"
-        );
-      const unresolved = () =>
-        a.deliveries.some(
-          (d) =>
-            d.status === "uncertain" ||
-            d.status === "sending" ||
-            d.status === "queued" ||
-            (d.mode === "follow_up" && d.status === "failed"),
-        );
-      if (!safeBoundary())
-        throw new Error("The conversation has no verified idle boundary");
+      const safeBoundary = () => this.canContinueFollowUps(a);
+      const unresolved = () => a.deliveries.some(unresolvedQueueDelivery);
       if (unresolved())
         throw new Error(
           "Inspect unresolved submissions before continuing the queue",
         );
+      if (
+        !this.handles.has(id) &&
+        ((a.backend !== "pi" && !localCodex(a)) || !a.threadId)
+      )
+        throw new Error("Session connection unavailable");
+      if (!safeBoundary())
+        throw new Error("The conversation has no verified idle boundary");
       if (!this.handles.has(id)) {
-        if ((a.backend !== "pi" && !localCodex(a)) || !a.threadId)
-          throw new Error("Session connection unavailable");
         const threadId = a.threadId;
         await this.handle(a, false);
-        if (
-          this.disposed ||
-          a.threadId !== threadId ||
-          !safeBoundary() ||
-          unresolved() ||
-          !this.handles.has(id)
-        )
+        if (a.threadId !== threadId || !safeBoundary() || !this.handles.has(id))
           throw new Error("The conversation changed while reconnecting");
       }
       a.followUpPaused = false;
@@ -4604,21 +4746,10 @@ export class Workspace {
     void this.serialize(id, async () => {
       const a = this.agent(id);
       if (
-        a.role !== "orc" ||
-        a.closed ||
         a.followUpPaused ||
-        a.closeRequest ||
         a.state !== "idle" ||
-        a.turnId ||
-        a.turnEnded !== true ||
         !this.handles.has(id) ||
-        a.deliveries.some(
-          (d) =>
-            d.status === "uncertain" ||
-            d.status === "sending" ||
-            d.status === "queued" ||
-            (d.mode === "follow_up" && d.status === "failed"),
-        )
+        !this.canContinueFollowUps(a)
       )
         return;
       const d = a.deliveries.find(
@@ -4650,27 +4781,45 @@ export class Workspace {
       if (this.state.agents.some((a) => a.id === id)) continue;
       if (check.timer) clearTimeout(check.timer);
       this.followUpChecks.delete(id);
+      this.legacyFollowUpChecked.delete(id);
       this.automaticFollowUps.delete(id);
     }
     for (const a of this.state.agents) {
+      const legacy =
+        a.followUpPaused && a.turnEnded !== true
+          ? a.deliveries.filter(
+              (d) =>
+                d.mode === "follow_up" &&
+                d.status === "sent" &&
+                d.turnId &&
+                !d.followUpEvidence,
+            )
+          : [];
+      const lastLegacy = legacy.findIndex(
+        (d) => d.id === this.legacyFollowUpChecked.get(a.id),
+      );
+      const legacyCandidate = legacy[(lastLegacy + 1) % legacy.length];
+      const knownCandidate =
+        a.deliveries.find(
+          (d) => d.mode === "follow_up" && d.status === "uncertain",
+        ) ?? followUpInspectionCandidate(a);
       const candidate =
         a.role === "orc" &&
         !a.closed &&
         a.threadId &&
-        (a.deliveries.find(
-          (d) => d.mode === "follow_up" && d.status === "uncertain",
-        ) ??
-          followUpInspectionCandidate(a));
+        (knownCandidate ?? legacyCandidate);
       const existing = this.followUpChecks.get(a.id);
       if (!candidate) {
         if (existing?.timer) clearTimeout(existing.timer);
         this.followUpChecks.delete(a.id);
+        this.legacyFollowUpChecked.delete(a.id);
         continue;
       }
       if (existing?.operationId === candidate.id) continue;
       if (existing?.timer) clearTimeout(existing.timer);
       const check = {
         operationId: candidate.id,
+        legacy: candidate === legacyCandidate && !knownCandidate,
         delay: 1000,
         timer: undefined as ReturnType<typeof setTimeout> | undefined,
       };
@@ -4682,6 +4831,7 @@ export class Workspace {
     id: string,
     check: {
       operationId: string;
+      legacy: boolean;
       delay: number;
       timer?: ReturnType<typeof setTimeout>;
     },
@@ -4699,10 +4849,16 @@ export class Workspace {
         // Unavailable or changed observations remain unknown.
       } finally {
         if (this.followUpChecks.get(id) === check && !this.disposed) {
+          if (check.legacy)
+            this.legacyFollowUpChecked.set(id, check.operationId);
           this.followUpChecks.delete(id);
           this.scheduleFollowUpChecks();
           const next = this.followUpChecks.get(id);
-          if (next?.operationId === check.operationId) {
+          if (
+            next &&
+            (next.operationId === check.operationId ||
+              (check.legacy && next.legacy))
+          ) {
             if (next.timer) clearTimeout(next.timer);
             next.delay = Math.min(check.delay * 2, 30000);
             this.armFollowUpCheck(id, next);
@@ -6089,6 +6245,8 @@ export class Workspace {
       if (check.timer) clearTimeout(check.timer);
     this.followUpChecks.clear();
     this.automaticFollowUps.clear();
+    this.followUpAdmissions.clear();
+    this.pendingFollowUpTerminals = new WeakMap();
     this.deferredReports.clear();
     this.branches.dispose();
     for (const watch of this.provisionalWatches) watch.invalidate();
