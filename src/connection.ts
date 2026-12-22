@@ -126,7 +126,7 @@ export class LocalConnection {
   private users: View["users"];
   constructor(
     private changed: (view: View) => void,
-    private offline: (id: string) => void,
+    private offline: (id: string, revoked: boolean) => void,
   ) {}
   snapshot(): Snapshot {
     return {
@@ -205,6 +205,14 @@ export class LocalConnection {
     let closed = false;
     const socket = this.socket();
     link.socket = socket;
+    let revoked = false;
+    socket.addEventListener(
+      "close",
+      (event) => {
+        revoked = event.code === 4001 && event.reason === "session_revoked";
+      },
+      { once: true },
+    );
     const offline = () => {
       if (closed || this.disposed || generation !== link.generation) return;
       closed = true;
@@ -217,9 +225,10 @@ export class LocalConnection {
         if (id.startsWith(link.config.id + ":")) delete this.details[id];
       historyCache.reconnect(link.config.id);
       link.host.error = "Instance disconnected. Reconnecting automatically.";
-      this.offline(link.config.id);
+      this.offline(link.config.id, revoked);
       this.publish();
-      link.retry = setTimeout(() => void this.connect(link), 1000);
+      if (!revoked)
+        link.retry = setTimeout(() => void this.connect(link), 1000);
     };
     try {
       const client = await openGrove(

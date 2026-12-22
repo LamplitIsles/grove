@@ -154,7 +154,7 @@ for (const [name, viewport] of [
       await page.evaluate(
         (other) =>
           localStorage.getItem(
-            `flickgrove/${location.origin}/composer/${other}`,
+            `flickgrove/${location.origin}/user/fixture-user/composer/${other}`,
           ),
         other,
       ),

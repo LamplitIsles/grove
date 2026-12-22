@@ -71,6 +71,13 @@
       "when": 1795190996971,
       "tag": "0009_delivery_message_files",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797951048055,
+      "tag": "0010_queue_events",
+      "breakpoints": true
     }
   ]
 }

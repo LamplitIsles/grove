@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { readMigrationFiles } from "drizzle-orm/migrator";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
 import type { Question } from "../src/contracts";
 import type { RuntimeAgent, RuntimeDelivery as Delivery } from "./runtime";
@@ -265,6 +265,11 @@ export class WorkspaceStore {
       }
       // Drizzle owns the transaction including legacy SQL conversion and log insert.
       migrate(this.db, { migrationsFolder });
+      this.db
+        .insert(s.queueStream)
+        .values({ id: 1, generation: crypto.randomUUID() })
+        .onConflictDoNothing()
+        .run();
     } catch (error) {
       this.sqlite.close();
       throw error;
@@ -441,6 +446,7 @@ export class WorkspaceStore {
       const key = JSON.stringify([a.id, d.id]);
       if (!positions.has(d)) {
         positions.set(d, position);
+        this.positions.set(d, position);
         observe(d, deliveryKeys, () =>
           this.deliveries.set(key, { a, d, position: positions.get(d)! }),
         );
@@ -494,17 +500,78 @@ export class WorkspaceStore {
     }
     return a;
   }
-  flush() {
+  queuePosition(d: Delivery) {
+    const position = this.positions.get(d);
+    if (position === undefined) throw new Error("Queue position unavailable");
+    return position;
+  }
+  queueDirtySessions() {
+    return new Set([
+      ...this.sessions.keys(),
+      ...[...this.deliveries.values()].map(({ a }) => a.id),
+      ...[...this.deleted.values()].map(({ sessionId }) => sessionId),
+    ]);
+  }
+  queueProgress() {
+    return {
+      generation: this.db
+        .select()
+        .from(s.queueStream)
+        .where(eq(s.queueStream.id, 1))
+        .get()!.generation,
+      head: this.db
+        .select({
+          value: sql<number>`coalesce(max(${s.queueEvents.sequence}), 0)`,
+        })
+        .from(s.queueEvents)
+        .get()!.value,
+    };
+  }
+  queueEventsAfter(after: number, limit: number) {
+    return this.db
+      .select()
+      .from(s.queueEvents)
+      .where(gt(s.queueEvents.sequence, after))
+      .orderBy(s.queueEvents.sequence)
+      .limit(limit)
+      .all();
+  }
+  *queueEventsFor(sessionIds: string[]) {
+    for (const sessionId of sessionIds) {
+      let after = 0;
+      for (;;) {
+        const rows = this.db
+          .select()
+          .from(s.queueEvents)
+          .where(
+            and(
+              eq(s.queueEvents.sessionId, sessionId),
+              gt(s.queueEvents.sequence, after),
+            ),
+          )
+          .orderBy(s.queueEvents.sequence)
+          .limit(500)
+          .all();
+        yield* rows;
+        if (rows.length < 500) break;
+        after = rows.at(-1)!.sequence;
+      }
+    }
+  }
+  flush(queueChanges: { sessionId: string; change: s.QueueChange }[] = []) {
     if (
       !this.sessions.size &&
       !this.configs.size &&
       !this.deliveries.size &&
       !this.questions.size &&
       !this.deleted.size &&
-      !this.fences.size
+      !this.fences.size &&
+      !queueChanges.length
     )
       return;
     this.db.transaction((tx) => {
+      if (queueChanges.length)
+        tx.insert(s.queueEvents).values(queueChanges).run();
       for (const a of this.sessions.values()) {
         const row = sessionRow(a);
         tx.insert(s.sessions)

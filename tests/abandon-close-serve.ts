@@ -52,7 +52,7 @@ const server = Bun.serve({
   idleTimeout: 0,
   websocket: groveWebsocket,
   async fetch(request, server) {
-    const auth = fixtureAuth(request);
+    const auth = fixtureAuth(request, owner);
     if (auth) return auth;
     const url = new URL(request.url);
     if (url.pathname === "/fixture/reset") {

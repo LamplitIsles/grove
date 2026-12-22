@@ -14,7 +14,7 @@ for (const failure of ["reads", "reads-and-optional-writes", "journal-write"]) {
     const { agents } = await (
       await request.get(origin + "/fixture/snapshot")
     ).json();
-    const draftKey = `flickgrove/${origin}/composer/${agents[0].id}`;
+    const draftKey = `flickgrove/${origin}/user/fixture-user/composer/${agents[0].id}`;
     await page.addInitScript(
       ({ failure, draftKey }) => {
         const local = localStorage,

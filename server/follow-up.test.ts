@@ -144,6 +144,21 @@ test("completed follow-up stays out of the queue after an unrelated report becom
   });
   expect(f.app.detail(a.id).followUps).toEqual([]);
   expect(f.app.detail(a.id).canContinueFollowUps).toBe(true);
+  const queueEvents = f.app.store
+    .queueEventsAfter(0, 1000)
+    .filter((event) => event.sessionId === a.id);
+  const projected = new Map<string, string>();
+  for (const event of queueEvents) {
+    for (const id of event.change.remove) projected.delete(id);
+    for (const { item } of event.change.upsert)
+      projected.set(item.id, item.status);
+  }
+  expect([...projected.keys()]).not.toContain("old");
+  expect([...projected.keys()]).not.toContain("report");
+  expect(queueEvents.at(-1)?.change.canContinue).toBe(true);
+  expect(
+    f.runtime.inputs.filter((input) => input.clientId === "old"),
+  ).toHaveLength(1);
   expect((await f.app.synchronizeDetail(a.id)).followUps).toEqual([]);
   f.restart();
   expect(f.app.detail(a.id).followUps).toEqual([]);
@@ -854,6 +869,29 @@ test("admission without a settled turn stays visible and protects the remaining 
   expect(
     f.app.detail(a.id).followUps?.find((d) => d.id === "original")?.status,
   ).toBe("sent");
+  const rows = new Map<
+    string,
+    { position: number; item: { id: string; text: string; status: string } }
+  >();
+  for (const { change } of f.app.store
+    .queueEventsAfter(0, 1000)
+    .filter((event) => event.sessionId === a.id)) {
+    for (const id of change.remove) rows.delete(id);
+    for (const row of change.upsert) rows.set(row.item.id, row);
+  }
+  expect(
+    [...rows.values()]
+      .sort((a, b) => a.position - b.position)
+      .map(({ item }) => ({
+        id: item.id,
+        text: item.text,
+        status: item.status,
+      })),
+  ).toEqual(
+    f.app
+      .detail(a.id)
+      .followUps!.map(({ id, text, status }) => ({ id, text, status })),
+  );
   expect(f.app.lookupFollowUp(a.id, "later")?.status).toBe("waiting");
   await expect(f.app.resumeFollowUps(a.id)).rejects.toThrow();
   await expect(f.app.cancelFollowUp(a.id, "original")).rejects.toThrow();
@@ -1421,7 +1459,12 @@ test("Chord follow-up methods expose qualified state and original operation look
     }),
   );
   expect(queued.id).toBe(id);
-  expect(queued.followUps?.[0]).toMatchObject({
+  expect(
+    f.app.store
+      .queueEventsAfter(0, 100)
+      .flatMap((event) => event.change.upsert)
+      .at(-1)?.item,
+  ).toMatchObject({
     id: "queue",
     mode: "follow_up",
     status: "waiting",

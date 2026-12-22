@@ -22,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { Workspace } from "../server/workspace";
 import { WorkspaceStore } from "../server/workspace-store";
 import { HostService } from "../server/hosts";
+import { fixtureAuth } from "./fixture-auth";
 import { createHandler, createUpgrade } from "../server/http";
 import { groveWebsocket, type SocketData } from "../server/chord-socket";
 import { type RuntimeEvent, DeliveryRejected } from "../server/runtime";
@@ -82,6 +83,7 @@ let queueAck: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 let queueAckWaiting = false;
 let queueLookupGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 let queueLookupCount = 0;
+let enqueueCount = 0;
 let freshNoWorkers = false;
 let longConversations = false;
 let rowConversations = false;
@@ -304,6 +306,7 @@ function unit(
   });
   const enqueue = app.enqueueFollowUp.bind(app);
   app.enqueueFollowUp = async (...args) => {
+    enqueueCount++;
     if (queueRejection) {
       const gate = queueRejection;
       queueRejectionWaiting = true;
@@ -562,6 +565,7 @@ async function reset(mode = "working") {
   queueLookupGate?.resolve();
   queueLookupGate = undefined;
   queueLookupCount = 0;
+  enqueueCount = 0;
   sendGate.resolve();
   sendGate = Promise.withResolvers<void>();
   const workers = ![
@@ -577,7 +581,35 @@ async function reset(mode = "working") {
     mode === "empty"
       ? []
       : [
-          agent("orc", "orc", "Streaming voice input", 0),
+          {
+            ...agent("orc", "orc", "Streaming voice input", 0),
+            ...(mode === "queue-recovery"
+              ? {
+                  followUpPaused: true,
+                  deliveries: [
+                    {
+                      id: "historic",
+                      mode: "follow_up" as const,
+                      status: "sent" as const,
+                      source: "user" as const,
+                      turnId: "historic-turn",
+                      text: "Completed old follow-up",
+                      at: 1,
+                      questionIds: [],
+                    },
+                    {
+                      id: "report",
+                      mode: "direct" as const,
+                      status: "uncertain" as const,
+                      source: "worker" as const,
+                      text: "Unknown report",
+                      at: 2,
+                      questionIds: [],
+                    },
+                  ],
+                }
+              : {}),
+          },
           agent("reader-orc", "orc", "Reader performance", 1),
           ...(activityFixture
             ? [
@@ -810,13 +842,8 @@ const server = Bun.serve({
     );
     if (v) return v === true ? undefined : v;
     const url = new URL(request.url);
-    // Legacy voice fixtures test the composer without an authentication server.
-    if (process.env.GROVE_TEST_AUTH_STUB && url.pathname === "/api/auth/status")
-      return Response.json({
-        state: "signed_in",
-        user: { id: "fixture-user", name: "Fixture", color: "#555555" },
-        colors: ["#555555"],
-      });
+    const auth = fixtureAuth(request, current.service);
+    if (auth) return auth;
     if (url.pathname === "/fixture/send-reply" && request.method === "POST") {
       const { action, error } = (await request.json()) as {
         action: "arm" | "release";
@@ -874,6 +901,7 @@ const server = Bun.serve({
         queueRejectionWaiting,
         queueAckWaiting,
         queueLookupCount,
+        enqueueCount,
         hub: current.service.identity.id,
         quotaReads,
         localAgents: current.app.snapshot().agents,
@@ -964,6 +992,7 @@ const server = Bun.serve({
         questionLong?: boolean;
         externalQuestionHistory?: boolean;
         restartHub?: boolean;
+        revokeChord?: boolean;
         closedAgent?: string;
         append?: { agentId: string; text: string };
       };
@@ -1022,6 +1051,9 @@ const server = Bun.serve({
           "-m",
           body.branch,
         );
+      if (body.revokeChord)
+        for (const socket of browserSockets)
+          socket.close(4001, "session_revoked");
       if (body.restartHub) {
         const prior = current;
         const inputs = [...prior.runtime.inputs];

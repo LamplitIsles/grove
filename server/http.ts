@@ -1,5 +1,6 @@
 import type { GroveAuth } from "./auth";
 import { browserOrigin } from "./browser-origin";
+import { queueSyncHttp } from "./queue-sync-http";
 import { readingHttp } from "./reading-http";
 import { filePreview } from "./file-preview";
 import { voiceHttp } from "./voice-http";
@@ -156,6 +157,8 @@ export function createHandler(workspace: Workspace, options: Options) {
       : [origin, options.localOrigin?.()].filter(
           (value): value is string => !!value,
         );
+    if (url.pathname === "/api/queue-sync")
+      return queueSyncHttp(request, options.service, origins, options.auth);
     let human: import("./auth").HumanSession | null | undefined;
     if (options.auth && !mcp) {
       if (url.pathname.startsWith("/api/auth/")) {

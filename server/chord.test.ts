@@ -26,6 +26,10 @@ import {
   RequestTimeout,
 } from "../src/chord-client";
 import type { Detail } from "../src/contracts";
+import {
+  enqueueFollowUpResultSchema,
+  lookupFollowUpResultSchema,
+} from "../src/queue-contract";
 import type { CloseStatus, Receipt, View } from "../src/chord-contract";
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -455,10 +459,42 @@ test("independent clients share the durable FIFO and observe pending counts with
   ]);
   await l.call("send", { id, text: "initial", operationId: initialOp });
   const initialTurn = f.app.detail(agent.id).turnId!;
-  await Promise.all([
+  const receipts = await Promise.all([
     l.call("enqueueFollowUp", { id, text: "from left", operationId: "left" }),
     r.call("enqueueFollowUp", { id, text: "from right", operationId: "right" }),
   ]);
+  for (const [index, receipt] of receipts.entries()) {
+    const progress = enqueueFollowUpResultSchema.parse(receipt).queueProgress;
+    expect(progress.generation).toBe(f.app.store.queueProgress().generation);
+    expect(
+      f.app.store
+        .queueEventsAfter(0, 100)
+        .some(
+          (event) =>
+            event.sequence <= progress.head &&
+            event.change.upsert.some(
+              (row) => row.item.id === ["left", "right"][index],
+            ),
+        ),
+    ).toBe(true);
+    expect(receipt).not.toHaveProperty("followUps");
+    expect(receipt).not.toHaveProperty("canContinueFollowUps");
+    const operationId = ["left", "right"][index];
+    const lookup = lookupFollowUpResultSchema.parse(
+      await l.call("lookupFollowUp", { id, operationId }),
+    );
+    expect(lookup).toMatchObject({
+      id: operationId,
+      status: "waiting",
+      queueProgress: { generation: progress.generation },
+    });
+    expect(lookup!.queueProgress.head).toBeGreaterThanOrEqual(progress.head);
+  }
+  expect(
+    lookupFollowUpResultSchema.parse(
+      await l.call("lookupFollowUp", { id, operationId: "absent" }),
+    ),
+  ).toBeNull();
   const order = f.app.detail(agent.id).followUps!.map((d) => d.id);
   expect(new Set(order)).toEqual(new Set(["left", "right"]));
   await until(
@@ -468,6 +504,8 @@ test("independent clients share the durable FIFO and observe pending counts with
   );
   expect(left?.details[id]?.followUpCount).toBe(2);
   expect(right?.details[id]?.followUpCount).toBe(2);
+  expect(left?.details[id]).not.toHaveProperty("followUps");
+  expect(left?.details[id]).not.toHaveProperty("canContinueFollowUps");
   const gate = Promise.withResolvers<string>();
   f.runtime.sendOverride = async (_id, _text, _turn, startOnly) =>
     startOnly ? gate.promise : "unexpected";
@@ -503,6 +541,19 @@ test("independent clients share the durable FIFO and observe pending counts with
       left?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 0 &&
       right?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 0,
   );
+  const completed = lookupFollowUpResultSchema.parse(
+    await l.call("lookupFollowUp", { id, operationId: order[1] }),
+  );
+  expect(completed).toMatchObject({ id: order[1], status: "sent" });
+  expect(
+    f.app.store
+      .queueEventsAfter(0, 100)
+      .some(
+        (event) =>
+          event.sequence <= completed!.queueProgress.head &&
+          event.change.remove.includes(order[1]),
+      ),
+  ).toBe(true);
   await r.call("enqueueFollowUp", {
     id,
     text: "from left",
@@ -1431,8 +1482,17 @@ test("#5335 follow-up full barrier defeats a late same-ID call after room and re
     f.restart();
     const reconnected = await f.client();
     expect(
-      await reconnected.call("lookupFollowUp", { id, operationId: "same-id" }),
-    ).toMatchObject({ status: "cancelled", error: "Follow-up queue is full" });
+      lookupFollowUpResultSchema.parse(
+        await reconnected.call("lookupFollowUp", {
+          id,
+          operationId: "same-id",
+        }),
+      ),
+    ).toMatchObject({
+      status: "cancelled",
+      error: "Follow-up queue is full",
+      queueProgress: { generation: f.app.store.queueProgress().generation },
+    });
     await expect(
       reconnected.call("enqueueFollowUp", {
         id,

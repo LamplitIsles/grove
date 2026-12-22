@@ -436,7 +436,7 @@ const server = Bun.serve({
   async fetch(request, server) {
     if (offline && new URL(request.url).pathname.startsWith("/api/"))
       return new Response("Synthetic outage", { status: 503 });
-    const auth = fixtureAuth(request);
+    const auth = fixtureAuth(request, local.service);
     if (auth) return auth;
     const upgraded = createUpgrade(local.app, {
       service: local.service,

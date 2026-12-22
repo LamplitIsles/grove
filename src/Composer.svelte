@@ -4,19 +4,24 @@
   import { Button } from '$lib/components/ui/button/index.js';
   import { Textarea } from '$lib/components/ui/textarea/index.js';
   import { Plus, MessagesSquare, Hammer, Bug, ClipboardCheck, RotateCcw, Telescope, X, ArrowUp, Square, Sparkles, ListPlus, FileIcon, ImageIcon } from '@lucide/svelte';
-  import { storagePrefix, readingCache, connection, reserveSubmission } from './api';
+  import { composerKey, pendingEntries, pendingKey as operationKey, type PendingQueue } from "./queue-journal";
+  import type { QueueProgress } from "./queue-contract";
+  import { readingCache, connection, reserveSubmission } from './api';
   import { Mic, LoaderCircle } from '@lucide/svelte';
   import { canCaptureVoice, VoiceRecordingController, type VoiceRecordingStatus } from './voice-input';
   import { getAttachmentDrafts, attachmentError, attachmentKind, discardAttachments, fileSize, imagePreview, uploadAttachments, type AttachmentDraft, type AttachmentDraftState, type AttachmentRefs } from './attachments';
   import { onMount, tick, untrack } from 'svelte';
   import { registerComposerDraft } from './question-state.svelte';
-  import type { Delivery, Skill } from './contracts';
+  import type { Skill } from './contracts';
   import SkillSearch from './SkillSearch.svelte';
   import * as m from './paraglide/messages';
-  let { agentId, project, centralSkills = false, allowFiles = true, skills, connected, suspended = false, working = false, stopping = false, followUps = [], paused = false, canContinueFollowUps = false, queueReady = false, onenqueue, oncheckqueue, onqueueaction, onstop, onsend, onbeginSend, onpositionSent }: { agentId: string; project: string; centralSkills?: boolean; allowFiles?: boolean; skills: Skill[]; connected: boolean; suspended?: boolean; working?: boolean; stopping?: boolean; followUps?: Delivery[]; paused?: boolean; canContinueFollowUps?: boolean; queueReady?: boolean; onenqueue: (id:string,text:string,operationId:string,refs:AttachmentRefs) => Promise<{status:"accepted" | "rejected" | "unknown";error?:string}>; oncheckqueue: (id:string,operationId:string) => Promise<Delivery | null>; onqueueaction: (id:string,member:"cancelFollowUp" | "resumeFollowUps",operationId?:string) => Promise<void>; onstop?: () => Promise<boolean>; onsend: (agentId: string, text: string, requestId: string, refs: AttachmentRefs) => Promise<boolean>; onbeginSend?: () => number | undefined; onpositionSent?: (operation: string, generation: number) => void } = $props();
+  let { agentId, project, centralSkills = false, allowFiles = true, skills, connected, suspended = false, working = false, stopping = false, queueReady = false, queueView = null, queueUser, onenqueue, oncheckqueue, onqueueaction, onstop, onsend, onbeginSend, onpositionSent }: { agentId: string; project: string; centralSkills?: boolean; allowFiles?: boolean; skills: Skill[]; connected: boolean; suspended?: boolean; working?: boolean; stopping?: boolean; queueReady?: boolean; queueView?: import("./queue-replica").QueueView | null; queueUser: string; onenqueue: (id:string,text:string,operationId:string,refs:AttachmentRefs) => Promise<{status:"accepted" | "rejected" | "unknown"; queueProgress?:import("./queue-contract").QueueProgress;error?:string}>; oncheckqueue: (id:string,operationId:string) => Promise<import("./queue-contract").LookupFollowUpResult>; onqueueaction: (id:string,member:"cancelFollowUp" | "resumeFollowUps",operationId?:string) => Promise<void>; onstop?: () => Promise<boolean>; onsend: (agentId: string, text: string, requestId: string, refs: AttachmentRefs) => Promise<boolean>; onbeginSend?: () => number | undefined; onpositionSent?: (operation: string, generation: number) => void } = $props();
+  const followUps = $derived(queueView?.items ?? []);
+  const paused = $derived(queueView?.paused);
+  const canContinueFollowUps = $derived(queueView?.canContinue);
   let draftReadable = true;
   function readDraft(fallback = '') {
-    try { return localStorage.getItem(`${storagePrefix}/composer/${agentId}`) ?? ''; }
+    try { return localStorage.getItem(composerKey(queueUser,agentId)) ?? ''; }
     catch { draftReadable = false; return fallback; }
   }
   let text = $state(untrack(() => readDraft()));
@@ -40,24 +45,19 @@
     if (next.items?.length || next.transfer || next.notice || next.intaking) attachmentDrafts.set(owner, next);
     else attachmentDrafts.delete(owner);
   }
-  type PendingQueue = AttachmentRefs & { id: string; text: string; attachmentIds: string[]; error?: string };
-  const pendingPrefix = untrack(() => `${storagePrefix}/follow-up/${encodeURIComponent(agentId)}/`);
-  const pendingKey = (id: string) => `${pendingPrefix}${encodeURIComponent(id)}`;
-  function readPending(): PendingQueue[] {
-    try {
-      return Object.keys(localStorage).filter(key => key.startsWith(pendingPrefix)).flatMap(key => {
-        try {
-          const value = JSON.parse(localStorage.getItem(key) ?? "null");
-          const ids = value?.attachmentIds ?? value?.imageIds;
-          if (!value || typeof value.id !== "string" || key !== pendingKey(value.id) ||
-              typeof value.text !== "string" || !Array.isArray(ids) ||
-              ids.some((id: unknown) => typeof id !== "string")) return [];
-          return [{ ...value, attachmentIds: ids }];
-        } catch { return []; }
-      });
-    } catch { return []; }
-  }
+  const pendingKey = (id:string) => operationKey(agentId,id);
+  const readPending = () => pendingEntries(queueUser,agentId);
   let pendingQueue = $state<PendingQueue[]>(untrack(readPending));
+  const unresolved = $derived(pendingQueue.find(item => !item.error && !item.progress));
+  $effect(() => {
+    const view = queueView;
+    if (!view) return;
+    const applied = pendingQueue.filter(({progress}) => progress &&
+      (progress.generation !== view.generation || view.sequence >= progress.head));
+    if (!applied.length) return;
+    for (const entry of applied) localStorage.removeItem(pendingKey(entry.id));
+    pendingQueue = readPending();
+  });
   let queueError = $state("");
   let queueBusy = $state(false);
   const queueing = $derived(queueBusy && submitting);
@@ -66,7 +66,7 @@
   const matchesQueuedText = (draftText: string, pending: PendingQueue) =>
     submissionText(draftText, !!(pending.images?.length || pending.files?.length)) === pending.text;
   const unresolvedDraft = $derived(pendingQueue.some(pending =>
-    !pending.error && matchesQueuedText(text, pending) &&
+    !pending.error && !pending.progress && matchesQueuedText(text, pending) &&
     attachments.every(item => pending.attachmentIds.includes(item.id)),
   ));
   let voiceStatus = $state<VoiceRecordingStatus>("idle");
@@ -130,14 +130,21 @@
     const sync = (event: Event) => {
       if ((event as CustomEvent).detail.agentId === agentId) pendingQueue = readPending();
     };
-    const draftCleared = (event: Event) => {
-      const changed = (event as CustomEvent<{ agentId: string; text: string }>).detail;
-      if (changed.agentId === agentId && changed.text === text) text = "";
+    const receiptChanged = (event: StorageEvent) => {
+      if (event.storageArea !== localStorage) return;
+      if (event.key === null || pendingQueue.some(item => pendingKey(item.id) === event.key))
+        pendingQueue = readPending();
     };
+    const draftCleared = (event: Event) => {
+      const changed = (event as CustomEvent<{ agentId: string; text: string; userId: string }>).detail;
+      if (changed.userId === queueUser && changed.agentId === agentId && changed.text === text) text = "";
+    };
+    window.addEventListener("storage", receiptChanged);
     window.addEventListener("grove-queue-changed", sync);
     window.addEventListener("grove-composer-text-cleared", draftCleared);
     return () => {
       active = false;
+      window.removeEventListener("storage", receiptChanged);
       window.removeEventListener("grove-queue-changed", sync);
       window.removeEventListener("grove-composer-text-cleared", draftCleared);
     };
@@ -200,7 +207,7 @@
     const value = text;
     composerDraft?.update(value);
     if(!draftReadable)return; // Never overwrite an unreadable stored draft with the display fallback.
-    try { readingCache.writeDevice(`${storagePrefix}/composer/${agentId}`, text); }
+    try { readingCache.writeDevice(composerKey(queueUser,agentId), text); }
     catch(e) { untrack(() => updateDraft(agentId, { notice: (e as Error).message })); }
   });
   async function restoreInput() { await tick(); input?.focus(); input?.setSelectionRange(insertion.start,insertion.end); }
@@ -226,12 +233,12 @@
     );
   }
   function resetDraft(owner: string, value: string) {
-    const textKey = `${storagePrefix}/composer/${owner}`;
+    const textKey = composerKey(queueUser,owner);
     if ((localStorage.getItem(textKey) ?? "") === value)
       readingCache.writeDevice(textKey, "");
     updateDraft(owner, { items: [] });
     if (active) text = "";
-    else window.dispatchEvent(new CustomEvent("grove-composer-text-cleared", { detail: { agentId: owner, text: value } }));
+    else window.dispatchEvent(new CustomEvent("grove-composer-text-cleared", { detail: { userId: queueUser, agentId: owner, text: value } }));
   }
   function startTransfer(owner: string, items: AttachmentDraft[]) {
     const notice = attachmentError(items);
@@ -279,20 +286,23 @@
   function syncPending(owner: string) {
     window.dispatchEvent(new CustomEvent("grove-queue-changed", { detail: { agentId: owner } }));
   }
-  function acceptPending(pending: PendingQueue, owner: string) {
-    if (!active || agentId !== owner) return;
+  function awaitingReceipt(id: string) {
+    return readPending().some(item => item.id === id && !item.progress && !item.error);
+  }
+  function acceptPending(pending: PendingQueue, owner: string, progress: QueueProgress) {
+    if (!active || agentId !== owner || !awaitingReceipt(pending.id)) return;
+    readingCache.writeDevice(pendingKey(pending.id), JSON.stringify({...pending,progress}));
     // The old selection is gone after reload. Allow clearing its original text
     // only if the user has not attached a new file or changed either text copy.
-    const textKey = `${storagePrefix}/composer/${owner}`;
+    const textKey = composerKey(queueUser,owner);
     if (matchesQueuedText(text, pending) && matchesQueuedText(localStorage.getItem(textKey) ?? "", pending) &&
         (!attachments.length || JSON.stringify(attachments.map(item => item.id)) === JSON.stringify(pending.attachmentIds))) {
       resetDraft(owner, text);
     }
-    localStorage.removeItem(pendingKey(pending.id));
-    pendingQueue = pendingQueue.filter(item => item.id !== pending.id);
+    pendingQueue = readPending();
   }
   function failPending(pending: PendingQueue, error: string) {
-    if (!localStorage.getItem(pendingKey(pending.id))) return;
+    if (!awaitingReceipt(pending.id)) return;
     readingCache.writeDevice(pendingKey(pending.id), JSON.stringify({ ...pending, error }));
     syncPending(agentId);
   }
@@ -301,8 +311,8 @@
     pendingQueue = readPending();
   }
   async function queue() {
-    if (!working || !queueReady || suspended || voiceBusy || composing || (!text.trim() && !attachments.length) ||
-        !connected || stopping || preparing || pendingQueue.some(item => !item.error) || queueBusy) return;
+    if (!working || suspended || voiceBusy || composing || (!text.trim() && !attachments.length) ||
+        !connected || stopping || preparing || !!unresolved || queueBusy) return;
     const owner = agentId, frozen = [...attachments], id = crypto.randomUUID();
     const value = submissionText(text, !!frozen.length);
     const controller = startTransfer(owner, frozen);
@@ -313,13 +323,15 @@
     try {
       const refs = await prepare(owner, id, value, "follow_up", frozen, controller);
       if (controller.signal.aborted) return;
-      const pending: PendingQueue = { id, text: value, attachmentIds: frozen.map(item => item.id), ...refs };
+      const pending: PendingQueue = { userId:queueUser, id, text: value, attachmentIds: frozen.map(item => item.id), ...refs };
       readingCache.writeDevice(pendingKey(id), JSON.stringify(pending));
       journalled = true;
       syncPending(owner);
       updateDraft(owner, { transfer: { controller } });
       const result = await onenqueue(owner, value, id, refs);
-      if (result.status === "accepted") acceptPending(pending, owner);
+      if (result.status === "accepted" && result.queueProgress) {
+        acceptPending(pending, owner, result.queueProgress);
+      }
       else if (result.status === "rejected") failPending(pending, result.error ?? "Could not queue message.");
     } catch (error) {
       if (!controller.signal.aborted) updateDraft(owner, { notice: (error as Error).message });
@@ -335,12 +347,12 @@
       const result=await oncheckqueue(owner,pending.id);
       if(!result)return;
       if(result.status === "cancelled")failPending(pending,result.error ?? m.queue_cancelled_draft());
-      else acceptPending(pending,owner);
+      else acceptPending(pending,owner,result.queueProgress);
     } catch { /* Retry the original lookup after the connection recovers. */ }
   }
   $effect(()=>{
-    const pending=pendingQueue.find(item=>!item.error);
-    if(!pending || !connected || !queueReady)return;
+    const pending=unresolved;
+    if(!pending || !connected)return;
     let cancelled=false;let delay=1000;let timer:ReturnType<typeof setTimeout>;
     const poll=async()=>{
       await checkQueue(pending);
@@ -382,7 +394,7 @@
       {#each followUps as item (item.id)}
         <div class="follow-up-item"><div class="follow-up-content"><div class="follow-up-text">{item.text || (item.files?.length ? "File attachment" : item.images?.length ? "Image message" : "Message")}</div>{#if item.status === "failed" && item.error}<span class="inline-error">{item.error}</span>{/if}</div><div class="follow-up-actions">{#if item.files?.length}<span>{item.files.length} file{item.files.length === 1 ? "" : "s"}</span>{/if}{#if item.images?.length}<span>{item.images.length} image{item.images.length===1 ? "" : "s"}</span>{/if}{#if item.status === "sending" || item.status === "uncertain"}<span>{m.sending()}</span>{:else if item.status === "sent"}<span>{m.queue_processing()}</span>{:else if item.status === "failed"}<span class="inline-error">{m.queue_failed()}</span>{/if}{#if item.status === "waiting" || item.status === "failed"}<Button variant="ghost" size="icon-sm" aria-label="Remove queued message" title="Remove queued message" disabled={!queueReady || queueBusy} onclick={()=>manageQueue("cancelFollowUp",item.id)}><X /></Button>{/if}</div></div>
       {/each}
-      {#each pendingQueue.filter(pending=>!followUps.some(item=>item.id===pending.id)) as pending (pending.id)}<div class="follow-up-item"><div class="follow-up-content"><div class="follow-up-text">{pending.text || (pending.files?.length ? "File attachment" : "Image message")}</div>{#if pending.error}<span class="inline-error">{pending.error}</span>{/if}</div><div class="follow-up-actions">{#if pending.attachmentIds.length}<span>{pending.attachmentIds.length} attachment{pending.attachmentIds.length === 1 ? "" : "s"}</span>{/if}{#if pending.error}<span class="inline-error">{m.queue_failed()}</span><Button variant="ghost" size="icon-sm" aria-label={m.queue_remove_failed()} title={m.queue_remove_failed()} onclick={()=>void discardFailed(pending)}><X /></Button>{:else if !queueing}<span>{m.queue_processing()}</span>{/if}</div></div>{/each}
+      {#each pendingQueue.filter(pending=>!followUps.some(item=>item.id===pending.id)) as pending (pending.id)}<div class="follow-up-item"><div class="follow-up-content"><div class="follow-up-text">{pending.text || (pending.files?.length ? "File attachment" : "Image message")}</div>{#if pending.error}<span class="inline-error">{pending.error}</span>{/if}</div><div class="follow-up-actions">{#if pending.attachmentIds.length}<span>{pending.attachmentIds.length} attachment{pending.attachmentIds.length === 1 ? "" : "s"}</span>{/if}{#if pending.error}<span class="inline-error">{m.queue_failed()}</span><Button variant="ghost" size="icon-sm" aria-label={m.queue_remove_failed()} title={m.queue_remove_failed()} onclick={()=>void discardFailed(pending)}><X /></Button>{:else if !queueing && !pending.progress}<span>{m.sending()}</span>{/if}</div></div>{/each}
     </section>
   {/if}
   <form class="composer" ondragover={e=>{if(e.dataTransfer?.types.includes("Files"))e.preventDefault();}} ondrop={e=>{e.preventDefault();void addFiles(Array.from(e.dataTransfer?.files ?? []));}} onsubmit={e => {e.preventDefault();void send();}}>
@@ -430,7 +442,7 @@
       </div>
       <div class="composer-actions">
         {#if working || stopping}<Button variant="secondary" class="round-action" size="icon-sm" title={m.stop_orc()} aria-label={m.stop_orc()} disabled={!connected || stopping} onclick={onstop}><Square /></Button>{/if}
-        {#if working}<Button variant="ghost" size="sm" aria-label="Queue for next turn" title="Queue for next turn · Tab" disabled={!queueReady || queueBusy || pendingQueue.some(item=>!item.error) || voiceBusy || (!text.trim() && !attachments.length) || !connected || stopping || preparing} onclick={queue}><ListPlus />Queue</Button>{/if}
+        {#if working}<Button variant="ghost" size="sm" aria-label="Queue for next turn" title="Queue for next turn · Tab" disabled={!connected || queueBusy || !!unresolved || voiceBusy || (!text.trim() && !attachments.length) || !connected || stopping || preparing} onclick={queue}><ListPlus />Queue</Button>{/if}
         <Button class="round-action" size="icon-sm" aria-label={m.send_message()} title={m.send_message()} disabled={voiceBusy || unresolvedDraft || (!text.trim() && !attachments.length) || !connected || stopping || preparing} type="submit"><ArrowUp /></Button>
       </div>
     </div>

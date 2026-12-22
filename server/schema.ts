@@ -279,3 +279,27 @@ export const deliveryQuestions = sqliteTable(
     }),
   ],
 );
+
+// One shared queue stream per workspace. Its generation identifies a fresh log
+// even if the instance ID survived a database replacement.
+export const queueStream = sqliteTable("queue_stream", {
+  id: integer("id").primaryKey(),
+  generation: text("generation").notNull(),
+});
+
+export type QueueChange = {
+  paused: boolean;
+  canContinue: boolean;
+  upsert: { position: number; item: Delivery }[];
+  remove: string[];
+};
+
+export const queueEvents = sqliteTable(
+  "queue_events",
+  {
+    sequence: integer("sequence").primaryKey({ autoIncrement: true }),
+    sessionId: text("session_id").notNull(),
+    change: json<QueueChange>("change").notNull(),
+  },
+  (t) => [index("queue_events_session").on(t.sessionId, t.sequence)],
+);

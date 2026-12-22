@@ -1,5 +1,5 @@
 import type { Agent } from "./contracts";
-import { storagePrefix } from "./api";
+import { composerKey } from "./queue-journal";
 import { dismissedAnswerOperations, outgoing } from "./outgoing.svelte";
 
 // Disclosure belongs to this visit. Answer drafts remain in the existing
@@ -18,13 +18,11 @@ export function registerComposerDraft(id: string, text: string) {
     },
   };
 }
-function hasComposerText(id: string): boolean {
+function hasComposerText(id: string, userId: string): boolean {
   const live = composerDrafts.get(id);
   if (live) return live.text.length > 0;
   try {
-    return (
-      (localStorage.getItem(`${storagePrefix}/composer/${id}`) ?? "").length > 0
-    );
+    return (localStorage.getItem(composerKey(userId, id)) ?? "").length > 0;
   } catch {
     return false;
   }
@@ -37,6 +35,7 @@ let items = new Set<string>();
 export function observeQuestions(
   agents: Agent[],
   selectedId: string | null,
+  userId: string,
   entering = false,
 ) {
   for (const id of Object.keys(questionPanels))
@@ -58,7 +57,7 @@ export function observeQuestions(
     (q) => q.state === "unanswered" && !blocked.has(q.id),
   );
   const next = new Set(pending.map((q) => q.itemId));
-  const hasText = hasComposerText(agent.id);
+  const hasText = hasComposerText(agent.id, userId);
   if (enteringVisit && hasText) setQuestionPanel(agent.id, false);
   else if (
     !hasText &&

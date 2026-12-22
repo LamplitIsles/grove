@@ -72,7 +72,7 @@ const server = Bun.serve({
   port: 0,
   websocket: groveWebsocket,
   async fetch(request, server) {
-    const auth = fixtureAuth(request);
+    const auth = fixtureAuth(request, service);
     if (auth) return auth;
     const up = upgrade(request, server);
     if (up) return up === true ? undefined : up;

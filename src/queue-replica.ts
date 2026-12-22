@@ -1,0 +1,275 @@
+import { createStorePromise } from "@livestore/livestore";
+import { makePersistedAdapter } from "@livestore/adapter-web";
+import QueueWorker from "./queue-worker?worker";
+import QueueSharedWorker from "@livestore/adapter-web/shared-worker?sharedworker";
+import { queueSchema, entries, sessions } from "./queue-schema";
+import { queueSyncPageSchema } from "./queue-contract";
+import type { Delivery } from "./contracts";
+
+export type QueueView = {
+  items: Delivery[];
+  paused: boolean;
+  canContinue: boolean;
+  ready: boolean;
+  generation: string;
+  sequence: number;
+};
+const prefix = "grove-queue-";
+const bindingKey = "flickgrove/queue-replica";
+const retired = "flickgrove/retired-queue/";
+type Binding = {
+  instanceId: string;
+  userId: string;
+  generation: string;
+  storeId: string;
+};
+function binding(): Binding | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(bindingKey) ?? "null");
+    if (
+      !value ||
+      !/^grove-queue-[a-f0-9-]{36}$/.test(value.storeId) ||
+      localStorage.getItem(retired + value.storeId)
+    )
+      return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+async function erase(id: string) {
+  if (!/^grove-queue-[a-f0-9-]{36}$/.test(id)) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    const directories = root as FileSystemDirectoryHandle & {
+      keys(): AsyncIterable<string>;
+    };
+    for await (const name of directories.keys()) {
+      if (name.startsWith("livestore-" + id + "@"))
+        await root.removeEntry(name, { recursive: true });
+    }
+    localStorage.removeItem(retired + id);
+  } catch {
+    // Another tab may still be releasing the SQLite handles.
+    setTimeout(() => {
+      if (localStorage.getItem(retired + id)) void erase(id);
+    }, 5000);
+  }
+}
+
+// A fresh login can mount a replacement watcher before sign-out returns.
+const signingOut = new Set<string>();
+
+export function retireQueue(userId: string) {
+  const old = binding();
+  if (old?.userId !== userId) return;
+  localStorage.removeItem(bindingKey);
+  try {
+    localStorage.setItem(retired + old.storeId, "1");
+  } catch {
+    // The detached directory can still be removed when storage is full.
+  }
+  void erase(old.storeId);
+}
+
+export function watchQueue(
+  userId: string,
+  show: (view: QueueView | null) => void,
+  signedOut: () => void,
+) {
+  const abort = new AbortController();
+  let current: string | undefined;
+  let scope: Binding | undefined;
+  let expires: ReturnType<typeof setTimeout>;
+  let channel: BroadcastChannel | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let release: (() => Promise<void>) | undefined;
+  let expected = 0,
+    online = false;
+  let render = () => {};
+  const changed = (e: StorageEvent) => {
+    if (e.key !== bindingKey) return;
+    const active = binding();
+    if (
+      !active ||
+      active.userId !== userId ||
+      (scope && active.storeId !== scope.storeId)
+    )
+      end(false);
+  };
+  function stop() {
+    if (abort.signal.aborted) return;
+    abort.abort();
+    clearTimeout(expires);
+    window.removeEventListener("storage", changed);
+    unsubscribe?.();
+    channel?.close();
+    void release?.();
+  }
+  function end(clear: boolean) {
+    if (abort.signal.aborted) return;
+    stop();
+    show(null);
+    try {
+      if (clear && scope && binding()?.storeId === scope.storeId)
+        retireQueue(userId);
+    } finally {
+      signedOut();
+    }
+  }
+  function expiry(at: number) {
+    clearTimeout(expires);
+    expires = setTimeout(
+      () => {
+        if (at > Date.now()) expiry(at);
+        else end(false);
+      },
+      Math.min(at - Date.now(), 2147483647),
+    );
+  }
+  async function start() {
+    for (const k of Object.keys(localStorage))
+      if (k.startsWith(retired)) void erase(k.slice(retired.length));
+    const response = await fetch("/api/queue-sync", {
+      cache: "no-store",
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]),
+    });
+    if (abort.signal.aborted) return;
+    if (response.status === 401) {
+      const reason = await response.json();
+      if (reason.error === "session_revoked" && !abort.signal.aborted)
+        retireQueue(userId);
+      return end(false);
+    }
+    if (!response.ok) throw new Error("Queue unavailable");
+    const page = queueSyncPageSchema.parse(await response.json());
+    if (abort.signal.aborted) return;
+    if (page.userId !== userId) {
+      retireQueue(userId);
+      return end(false);
+    }
+    const { instanceId, generation } = page;
+    const identity = { instanceId, generation, userId };
+    await navigator.locks.request(bindingKey, () => {
+      if (abort.signal.aborted) return;
+      const old = binding();
+      if (
+        old &&
+        (old.instanceId !== instanceId ||
+          old.userId !== userId ||
+          old.generation !== generation ||
+          signingOut.has(old.storeId))
+      )
+        retireQueue(old.userId);
+      scope = binding() ?? {
+        ...identity,
+        storeId: prefix + crypto.randomUUID(),
+      };
+      localStorage.setItem(bindingKey, JSON.stringify(scope));
+    });
+    if (!scope || abort.signal.aborted) return;
+    if (binding()?.storeId !== scope.storeId) return end(false);
+
+    expected = page.head;
+    online = true;
+    expiry(page.expiresAt);
+    const { storeId } = scope;
+    channel = new BroadcastChannel(storeId);
+    channel.onmessage = ({ data }) => {
+      if (abort.signal.aborted) return;
+      if (data.error && data.error !== "offline") {
+        end(
+          ["session_revoked", "identity_mismatch", "cursor_ahead"].includes(
+            data.error,
+          ),
+        );
+        return;
+      }
+      online = !data.error;
+      if (online) {
+        expected = Math.max(expected, data.head);
+        expiry(data.expiresAt);
+      }
+      render();
+    };
+    const store = await createStorePromise({
+      storeId,
+      schema: queueSchema,
+      disableDevtools: true,
+      syncPayload: identity,
+      adapter: makePersistedAdapter({
+        worker: QueueWorker,
+        sharedWorker: QueueSharedWorker,
+        storage: { type: "opfs" },
+      }),
+    });
+    if (abort.signal.aborted) {
+      await store.shutdownPromise();
+      if (localStorage.getItem(retired + storeId)) void erase(storeId);
+      return;
+    }
+    release = () => store.shutdownPromise();
+    render = () => {
+      if (!current || abort.signal.aborted) return;
+      if (!current.startsWith(instanceId + ":")) {
+        show(null);
+        return;
+      }
+      const sequence =
+        store.query(sessions.orderBy("sequence", "desc").limit(1))[0]
+          ?.sequence ?? 0;
+      const meta = store.query(sessions.where({ sessionId: current }))[0];
+      const rows = store.query(
+        entries.where({ sessionId: current }).orderBy("position", "asc"),
+      );
+      show({
+        items: rows.map((r) => JSON.parse(r.item)),
+        paused: meta?.paused ?? false,
+        canContinue: meta?.canContinue ?? false,
+        ready: online && sequence >= expected,
+        sequence,
+        generation,
+      });
+    };
+    unsubscribe = store.subscribe(
+      sessions.orderBy("sequence", "desc").limit(1),
+      render,
+    );
+    render();
+  }
+  async function connect() {
+    try {
+      await start();
+    } catch {
+      if (abort.signal.aborted) return;
+      console.warn("Queue synchronization unavailable");
+      channel?.close();
+      setTimeout(() => {
+        if (!abort.signal.aborted) void connect();
+      }, 3000);
+    }
+  }
+  window.addEventListener("storage", changed);
+  void connect();
+  return {
+    async signOut(request: () => Promise<void>) {
+      const original = scope ?? binding();
+      const id = original?.userId === userId ? original.storeId : undefined;
+      if (id) signingOut.add(id);
+      try {
+        await request();
+        const target = id ?? scope?.storeId;
+        if (target && binding()?.storeId === target) retireQueue(userId);
+      } finally {
+        if (id) signingOut.delete(id);
+      }
+    },
+    select(id: string | undefined) {
+      current = id;
+      show(null);
+      render();
+    },
+    stop,
+  };
+}

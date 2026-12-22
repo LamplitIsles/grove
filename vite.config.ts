@@ -10,6 +10,7 @@ import { sourceVersion } from "./server/instance-version";
 let outputDirectory = resolve("dist");
 let buildVersion: ReturnType<typeof sourceVersion> = null;
 export default defineConfig({
+  worker: { format: "es" },
   resolve: {
     alias: { $lib: fileURLToPath(new URL("./src/lib", import.meta.url)) },
   },
@@ -20,6 +21,22 @@ export default defineConfig({
       emitTsDeclarations: true,
       strategy: ["baseLocale"],
     }),
+    {
+      name: "queue-sqlite-dev",
+      apply: "serve",
+      configureServer(server) {
+        // Vite prebundles the SQLite loader independently of its WASM asset.
+        const wasm = readFileSync(
+          resolve("node_modules/@livestore/wa-sqlite/dist/wa-sqlite.wasm"),
+        );
+        server.middlewares.use((request, response, next) => {
+          if (!request.url?.split("?")[0].endsWith("/wa-sqlite.wasm"))
+            return next();
+          response.setHeader("Content-Type", "application/wasm");
+          response.end(wasm);
+        });
+      },
+    },
     svelte(),
     tailwind(),
     {

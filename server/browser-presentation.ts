@@ -33,9 +33,14 @@ export function browserMessages(
 }
 
 export function browserDetail(detail: Detail, recoveryCount?: number): Detail {
-  if (detail.role !== "orc") return detail;
+  const {
+    followUps: _followUps,
+    canContinueFollowUps: _canContinue,
+    ...browser
+  } = detail;
+  if (detail.role !== "orc") return browser;
   return {
-    ...detail,
+    ...browser,
     recoveryCount: recoveryCount ?? detail.recoveryCount,
     messages: browserMessages(detail.messages, detail.deliveries),
     deliveries: detail.deliveries.filter((d) => !memberDelivery(d)),

@@ -10,6 +10,9 @@
   import { passkeyClient } from "@better-auth/passkey/client";
   import { Button } from "$lib/components/ui/button/index.js";
   import { navigation, initializeNavigation, resumeFilePreview, openConversation, setSurface, back, validateNavigation, removeSidebarDrawer } from "./navigation.svelte";
+  import { pendingEntries } from "./queue-journal";
+  import { enqueueFollowUpResultSchema, lookupFollowUpResultSchema } from "./queue-contract";
+  import { watchQueue, type QueueView } from "./queue-replica";
   import { readingCache, reading, storagePrefix } from "./api";
   import { retainReading } from "./reading-cache";
   import { retainTranscriptPositions } from "./transcript-state";
@@ -24,7 +27,7 @@
   import type { Answer, Agent, Detail, HistorySession, Human, InstanceReloadResult, InstanceRestartResult, InstanceStatus, Model, Project, Settings, Skill, Snapshot } from "./contracts";
   import { api, editable, setClient } from "./api";
   import { RequestRejected, RequestTimeout } from "./chord-client";
-  import { lookupSchema, inspectRetrySchema, closeStatusSchema, deliverySchema, type Receipt } from "./chord-contract";
+  import { lookupSchema, inspectRetrySchema, closeStatusSchema, type Receipt } from "./chord-contract";
   import { addOutgoing, observeRetry, observeRetryLink, observeOutgoing, outgoing, withOutgoing, acceptReceipt, unknownOutgoing, submissionResult, dismissedAnswerOperations } from "./outgoing.svelte";
   import { setAttachmentDrafts, type AttachmentRefs } from "./attachments";
   import { SvelteMap } from "svelte/reactivity";
@@ -47,9 +50,10 @@
   import SessionHoverPreview from "./SessionHoverPreview.svelte";
   import SessionHistory from "./SessionHistory.svelte";
   import * as m from "./paraglide/messages";
-  let { user, colors, onlogout, ondisconnect } = $props<{user:Human; colors:string[]; onlogout:()=>void; ondisconnect:()=>void}>();
+  let { user, colors, onlogout, ondisconnect } = $props<{user:Human; colors:string[]; onlogout:()=>void; ondisconnect:(revoked:boolean)=>void}>();
   const attachmentDrafts = new SvelteMap<string, import("./attachments").AttachmentDraftState>();
   setAttachmentDrafts(attachmentDrafts);
+  let disposed = false;
   onMount(() => () => {
     for (const draft of attachmentDrafts.values()) draft.transfer?.controller.abort();
   });
@@ -127,7 +131,15 @@
   async function logout() {
     if (logoutBusy) return;
     logoutBusy = true; logoutError = "";
-    try { const result = await auth.signOut(); if (result.error) throw new Error(result.error.message ?? m.sign_out_failed()); onlogout(); }
+    try {
+      const request = async () => {
+        const result = await auth.signOut();
+        if (result.error) throw new Error(result.error.message ?? m.sign_out_failed());
+      };
+      if (replica) await replica.signOut(request);
+      else await request();
+      if (!disposed) onlogout();
+    }
     catch (cause) { logoutError = cause instanceof Error ? cause.message : m.sign_out_failed(); }
     finally { logoutBusy = false; }
   }
@@ -135,7 +147,7 @@
 
   $effect(() => resumeFilePreview());
   $effect(() => {
-    if (!navigation.surfaces.includes("file-preview")) untrack(() => observeQuestions(snapshot.agents, selectedId));
+    if (!navigation.surfaces.includes("file-preview")) untrack(() => observeQuestions(snapshot.agents, selectedId,user.id));
   });
   let client: LocalConnection | undefined;
   let composing = false;
@@ -150,7 +162,18 @@
   let hoverSequence = 0, hoverPoll: ReturnType<typeof setInterval> | undefined, hoverDelay: ReturnType<typeof setTimeout> | undefined, hoverBusy = false;
   let navigationReady = $state(false); let connectionReady = $state(false);
   let detail = $state<Detail | null>(null); let skills = $state<Skill[]>([]);
-  let queueAuthority = $state<string | null>(null);
+  let replica = $state.raw<ReturnType<typeof watchQueue>>();
+  let queueView = $state.raw<QueueView | null>(null);
+  onMount(() => {
+    const observer = watchQueue(user.id, view => queueView = view, onlogout);
+    replica = observer;
+    return observer.stop;
+  });
+  $effect(() => {
+    const id = selectedId;
+    const observer = replica;
+    untrack(() => observer?.select(id ?? undefined));
+  });
   let projects = $state<Project[]>([]); let projectsLoading = $state(true); let models = $state<Model[]>(preferences.models);
   let connected = $state(false); let loading = $state(true); let error = $state("");
   let now = $state(Date.now()); let sessionList: { focusSearch(): void; visibleIds(): string[]; openVisible(id: string): void; switchVisible(event: KeyboardEvent): void; keydown(event: KeyboardEvent): Promise<void>; expandFocused(): void; reveal(id: string): Promise<void>; closeTarget(): string | null; selectAgentOrg(agent: Agent): void };
@@ -229,7 +252,7 @@
   $effect(() => {
     if (!navigationReady) return;
     const id = navigation.details.at(-1) ?? null;
-    if (id !== selectedId) { ++sequence; selectedId = id; detail = null; queueAuthority = null; skills = []; error = ""; if (id) void restoreDetail(id); else { void client?.call("select", {ids:[]}).catch(() => {}); } }
+    if (id !== selectedId) { ++sequence; selectedId = id; detail = null; skills = []; error = ""; if (id) void restoreDetail(id); else { void client?.call("select", {ids:[]}).catch(() => {}); } }
   });
   $effect(() => {
     const kind = navigation.surfaces.find(s => s === "new" || s === "settings" || s === "sign-out" || s === "keys" || s === "abandon-close") ?? null;
@@ -239,7 +262,7 @@
     const seq = ++sequence;
     try {
       const result = await api<Detail>(`/agents/${id}`);
-      if (selectedId === id && seq === sequence) { observeOutgoing(result); detail = retainReading(detail, result); queueAuthority = id; readingCache.saveDetail(detail); }
+      if (selectedId === id && seq === sequence) { observeOutgoing(result); detail = retainReading(detail, result); readingCache.saveDetail(detail); }
     } catch (e) { if (selectedId === id && seq === sequence && connected) error = e instanceof Error ? e.message : m.load_failure(); }
   }
   function preview(id: string | null) {
@@ -289,7 +312,7 @@
     error = ""; selectedId = id;
     const host = id.split(":")[0];
     if (host !== (snapshot.entryId ?? instanceId)) { detail = null; return; }
-    observeQuestions(snapshot.agents,id,true);
+    observeQuestions(snapshot.agents,id,user.id,true);
     remembered = { ...remembered, [host]: id };
     if (detail?.id !== id) detail = readingCache.readDetail(id); skills = [];
     if (hosts.find(h=>h.id===id.split(":")[0])?.connected) {
@@ -305,7 +328,7 @@
     // Retain local read-only state until the instance supplies an authoritative snapshot.
     const retained = snapshot.agents.filter(a => value.hosts?.some(h => h.id === a.hostId && !h.connected) && !value.agents.some(next => next.hostId === a.hostId));
     value = { ...value, agents: [...value.agents, ...retained], hosts: value.hosts?.map(h => !h.connected && !h.lastSeen ? { ...h, lastSeen: snapshot.hosts?.find(old => old.id === h.id)?.lastSeen } : h) };
-    observeQuestions(value.agents, selectedId);
+    observeQuestions(value.agents, selectedId,user.id);
     if (selectedId && !value.agents.some(a => a.id === selectedId)) lostSelection = selectedId;
     snapshot = value;
     if (authoritative) for (const host of value.hosts ?? []) {
@@ -558,14 +581,14 @@
     try {
       const connection=queueConnection(id);
       submitted=true;
-      await connection.call("enqueueFollowUp",{id,text,operationId,images:refs.images,files:refs.files});
-      return {status:"accepted" as const};
+      const {queueProgress} = enqueueFollowUpResultSchema.parse(await connection.call("enqueueFollowUp",{id,text,operationId,images:refs.images,files:refs.files}));
+      return {status:"accepted" as const, queueProgress};
     } catch(e) {
       return {status:(!submitted || e instanceof RequestRejected ? "rejected" : "unknown") as "rejected" | "unknown",error:e instanceof Error ? e.message : m.load_failure()};
     }
   }
   async function lookupFollowUp(id:string,operationId:string) {
-    const result=deliverySchema.nullable().parse(await queueConnection(id).call("lookupFollowUp",{id,operationId}));
+    const result=lookupFollowUpResultSchema.parse(await queueConnection(id).call("lookupFollowUp",{id,operationId}));
     if(result && (result.id!==operationId || result.mode!=="follow_up")) throw new Error("Queue operation identity changed");
     return result;
   }
@@ -599,14 +622,7 @@
   const closeAgents = $derived(abandon ? snapshot.agents.filter(a => a.id === abandon!.id || a.ownerId === abandon!.id) : []);
   const closeWorking = $derived(closeAgents.filter(a => a.state === "working" || a.state === "stopping" || a.stop?.status === "pending" || a.currentExecution?.state === "working"));
   function localQueuePending(id: string) {
-    const prefix = `${storagePrefix}/follow-up/${encodeURIComponent(id)}/`;
-    try {
-      return Object.keys(localStorage).some(key => {
-        if (!key.startsWith(prefix)) return false;
-        try { const item = JSON.parse(localStorage.getItem(key) ?? "null"); return typeof item?.id === "string" && key === prefix + encodeURIComponent(item.id) && !item.error; }
-        catch { return false; }
-      });
-    } catch { return false; }
+    return pendingEntries(user.id,id).some(item => !item.error && !item.progress);
   }
   function localOutgoingPending(id: string) {
     const prefix = `${storagePrefix}/outgoing/${encodeURIComponent(id)}/`;
@@ -790,18 +806,16 @@
     const media = matchMedia("(min-width: 701px)");
     const resize = () => { desktop = media.matches; if (navigation.surfaces.includes("sidebar")) removeSidebarDrawer(); };
     media.addEventListener("change", resize);
-    let disposed=false;
     client=new LocalConnection(value=>{
       if(disposed)return;
       users = value.users;
       const before=snapshot;
       const entryWasConnected=before.hosts?.find(h=>h.id===value.snapshot.entryId)?.connected;
       connected=value.snapshot.hosts?.some(h=>h.connected)??false;
-      if(selectedId && !value.snapshot.hosts?.some(h=>selectedId!.startsWith(h.id+":") && h.connected))queueAuthority=null;
       notifications(before,value.snapshot);
       adopt(value.snapshot,true);const entry=value.snapshot.hosts?.find(h=>h.id===value.snapshot.entryId);loading=!!entry&&!entry.connected&&!entry.error;
       const incoming=selectedId&&value.details[selectedId];
-      if(incoming && value.snapshot.agents.some(a=>a.id===incoming.id)){observeOutgoing(incoming);detail=retainReading(detail?.messages.length ? detail : readingCache.readDetail(incoming.id),incoming);queueAuthority=incoming.id;readingCache.saveDetail(detail);}
+      if(incoming && value.snapshot.agents.some(a=>a.id===incoming.id)){observeOutgoing(incoming);detail=retainReading(detail?.messages.length ? detail : readingCache.readDetail(incoming.id),incoming);readingCache.saveDetail(detail);}
       void reconcilePending();
       for (const intent of closeRecovery.entries) {
         const peer = intent.agentId.split(":")[0];
@@ -813,8 +827,8 @@
         void refreshInstance();
         if(modal==="new")void loadProjects();
       }
-    },id=>{
-      ondisconnect();
+    },(id, revoked)=>{
+      ondisconnect(revoked);
       for(const pending of outgoing.entries)if(pending.agentId.startsWith(id+":")&&pending.status==='pending')unknownOutgoing(pending.agentId,pending.id,m.sending());
     });
     setClient(client);
@@ -852,7 +866,7 @@
   <div class="detail-slot">
   {#if !shownDetail}<div class="detail-empty"><div class="empty-tools"><Sidebar.Trigger />{@render globalActions()}</div><div class="empty-message" role="status"><p>{selectedId ? m.loading() : m.select_conversation()}</p>{#if selectedId}<Button variant="ghost" size="sm" onclick={closeDetail}>{m.back_sessions()}</Button>{/if}</div></div>{/if}
   {#if error && !modal && !shownDetail}<div class="app-error" role="alert"><span>{error}</span><Button variant="ghost" size="icon-sm" aria-label={m.close()} onclick={() => error = ""}><X /></Button></div>{/if}
-  {#if shownDetail && selectedId}{#key selectedId}<AgentDetail {globalActions} {showAuthors} {users} detail={shownDetail!} ready={!!detail} queueReady={queueAuthority === selectedId && connected && hostConnected} onenqueue={enqueueFollowUp} oncheckqueue={lookupFollowUp} onqueueaction={queueAction} tree={shownDetail!.role === "orc" ? target : owner} {owner} {skills} {now} connected={hostConnected} mediaConnected={connected && hostConnected} onstop={stop} onupdate={result => { if (selectedId === result.id) detail = result; snapshot = { ...snapshot, agents: snapshot.agents.map(a => a.id === result.id ? { ...a, model: result.model, effort: result.effort, serviceTier: result.serviceTier } : a) }; }} onrename={rename} onrefresh={load} onretryuser={retryUser} {retryErrors} dispatching={dispatches.filter(d=>d.key.startsWith(selectedId + "/") && dispatchActive(d)).map(d=>d.key.slice(selectedId!.length+1))} optimisticWorking={optimistic(selectedId)} actionError={error} closeError={closeError?.id === shownDetail.id ? closeError.reason : undefined} lastSeen={selectedHost?.lastSeen} workers={snapshot.agents.filter(w => w.ownerId === detail?.id)} onclose={closeDetail} onopen={id => open(id, true)} onsend={send} onanswer={answerBatch} onretry={retryDelivery} />{/key}{/if}
+  {#if shownDetail && selectedId}{#key selectedId}<AgentDetail {globalActions} {showAuthors} {users} detail={shownDetail!} ready={!!detail} queueReady={!!queueView?.ready && connected && hostConnected} {queueView} queueUser={user.id} onenqueue={enqueueFollowUp} oncheckqueue={lookupFollowUp} onqueueaction={queueAction} tree={shownDetail!.role === "orc" ? target : owner} {owner} {skills} {now} connected={hostConnected} mediaConnected={connected && hostConnected} onstop={stop} onupdate={result => { if (selectedId === result.id) detail = result; snapshot = { ...snapshot, agents: snapshot.agents.map(a => a.id === result.id ? { ...a, model: result.model, effort: result.effort, serviceTier: result.serviceTier } : a) }; }} onrename={rename} onrefresh={load} onretryuser={retryUser} {retryErrors} dispatching={dispatches.filter(d=>d.key.startsWith(selectedId + "/") && dispatchActive(d)).map(d=>d.key.slice(selectedId!.length+1))} optimisticWorking={optimistic(selectedId)} actionError={error} closeError={closeError?.id === shownDetail.id ? closeError.reason : undefined} lastSeen={selectedHost?.lastSeen} workers={snapshot.agents.filter(w => w.ownerId === detail?.id)} onclose={closeDetail} onopen={id => open(id, true)} onsend={send} onanswer={answerBatch} onretry={retryDelivery} />{/key}{/if}
   {#if hoverAgent}{#key hoverAgent.id}<SessionHoverPreview agent={hoverAgent} detail={hoverDetail} loading={hoverLoading} error={hoverError} cached={hoverCached} connected={hoverConnected} agents={snapshot.agents} {showAuthors} {users} />{/key}{/if}
   </div>
 </main>

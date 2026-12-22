@@ -187,7 +187,9 @@ test("a quota failure while caching the snapshot does not disconnect the convers
   expect(
     await page.evaluate(
       (id) =>
-        localStorage.getItem(`flickgrove/${location.origin}/composer/${id}`),
+        localStorage.getItem(
+          `flickgrove/${location.origin}/user/fixture-user/composer/${id}`,
+        ),
       id,
     ),
   ).toBe("Keep my draft after closing");

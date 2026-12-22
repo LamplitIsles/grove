@@ -74,7 +74,7 @@ import {
   type MemberModelChoice,
 } from "./member-presets";
 import { listConfigFiles, type ConfigFileLocations } from "./config-files";
-import { sessions } from "./schema";
+import { sessions, type QueueChange } from "./schema";
 export const LIVE_BODY_LIMIT_BYTES = 128 * 1024 * 1024;
 type ProvisionalWatch = {
   agentId: string;
@@ -156,6 +156,15 @@ function followUpInspectionCandidate(a: RuntimeAgent) {
   );
 }
 
+function queueFollowUps(a: RuntimeAgent) {
+  const inspection = followUpInspectionCandidate(a);
+  return a.deliveries.filter(
+    (d) =>
+      d.mode === "follow_up" &&
+      (!["sent", "cancelled"].includes(d.status) || d === inspection),
+  );
+}
+
 function unresolvedQueueDelivery(d: RuntimeDelivery) {
   return (
     (d.source === "user" || d.source === "question") &&
@@ -186,8 +195,14 @@ type State = {
   agents: RuntimeAgent[];
   revision: number;
 };
+type QueueProjection = {
+  paused: boolean;
+  canContinue: boolean;
+  items: Map<string, { position: number; item: Delivery }>;
+};
 type InstanceSessionBlocker = InstanceStatus["sessions"][number];
 export class Workspace {
+  private readonly queueProjection = new Map<string, QueueProjection>();
   private instanceAction = false;
   private shuttingDown = false;
   private canContinueFollowUps(a: RuntimeAgent, claimedId?: string) {
@@ -747,6 +762,21 @@ export class Workspace {
       agents: this.store.openAgents().map((a) => this.store.track(a)),
       revision: 0,
     };
+    for (const event of this.store.queueEventsFor(
+      this.state.agents.filter((a) => a.role === "orc").map((a) => a.id),
+    )) {
+      const current = this.queueProjection.get(event.sessionId) ?? {
+        paused: false,
+        canContinue: false,
+        items: new Map(),
+      };
+      current.paused = event.change.paused;
+      current.canContinue = event.change.canContinue;
+      for (const id of event.change.remove) current.items.delete(id);
+      for (const row of event.change.upsert)
+        current.items.set(row.item.id, row);
+      this.queueProjection.set(event.sessionId, current);
+    }
     this.branches = new DirectoryBranches(
       () => {
         if (this.disposed) return;
@@ -875,12 +905,82 @@ export class Workspace {
       a.messages = window;
     }
     this.store.windows.clear();
+    const queueChanges: {
+      sessionId: string;
+      change: QueueChange;
+      projection: QueueProjection;
+    }[] = [];
+    const dirtyQueues = this.store.queueDirtySessions();
+    for (const a of this.state.agents) {
+      if (a.role !== "orc") continue;
+      const previous = this.queueProjection.get(a.id);
+      const paused = !a.closed && !!a.followUpPaused;
+      const canContinue = this.canContinueFollowUps(a);
+      if (
+        previous &&
+        !dirtyQueues.has(a.id) &&
+        previous.paused === paused &&
+        previous.canContinue === canContinue
+      )
+        continue;
+      const items = new Map<string, { position: number; item: Delivery }>();
+      if (!a.closed)
+        for (const d of queueFollowUps(a)) {
+          const item: Delivery = {
+            id: d.id,
+            mode: d.mode,
+            text: d.text.slice(0, 2000),
+            source: d.source,
+            status: d.status,
+            at: d.at,
+            questionIds: [],
+            images: d.images,
+            files: d.files,
+            error: d.error?.slice(0, 2000),
+            turnId: d.turnId,
+            recoveryRef: true,
+          };
+          items.set(d.id, { position: this.store.queuePosition(d), item });
+        }
+      const projection = { paused, canContinue, items };
+      const remove = previous
+        ? [...previous.items.keys()].filter((id) => !items.has(id))
+        : [];
+      const upsert = [...items.values()].filter(
+        (row) =>
+          JSON.stringify(previous?.items.get(row.item.id)) !==
+          JSON.stringify(row),
+      );
+      if (
+        !previous ||
+        previous.paused !== projection.paused ||
+        previous.canContinue !== projection.canContinue ||
+        remove.length ||
+        upsert.length
+      )
+        queueChanges.push({
+          sessionId: a.id,
+          change: {
+            paused: projection.paused,
+            canContinue: projection.canContinue,
+            upsert,
+            remove,
+          },
+          projection,
+        });
+    }
     try {
-      this.store.flush();
+      this.store.flush(
+        queueChanges.map(({ sessionId, change }) => ({ sessionId, change })),
+      );
     } catch (error) {
       this.writeFailure = error;
       throw error;
     }
+    for (const { sessionId, projection } of queueChanges)
+      this.queueProjection.set(sessionId, structuredClone(projection));
+    for (const a of this.state.agents)
+      if (a.closed) this.queueProjection.delete(a.id);
     this.state.agents = this.state.agents.filter((a) => !a.closed);
     const openIds = new Set(this.state.agents.map((a) => a.id));
     for (const [key, body] of this.liveBodies)
@@ -1744,7 +1844,6 @@ export class Workspace {
   }
   detail(id: string): Detail {
     const a = this.agent(id);
-    const inspectionCandidate = followUpInspectionCandidate(a);
     const deliveries = a.deliveries
       .filter(
         (d) =>
@@ -1766,14 +1865,10 @@ export class Workspace {
           ? { supersededBy: superseded.get(d.id)! }
           : {}),
       })),
-      followUps: a.deliveries
-        .filter(
-          (d) =>
-            d.mode === "follow_up" &&
-            (!["sent", "cancelled"].includes(d.status) ||
-              d === inspectionCandidate),
-        )
-        .map((d) => ({ ...deliveryMetadata(d), text: d.text.slice(0, 2000) })),
+      followUps: queueFollowUps(a).map((d) => ({
+        ...deliveryMetadata(d),
+        text: d.text.slice(0, 2000),
+      })),
     };
   }
   async synchronizeDetail(id: string) {
@@ -2236,6 +2331,7 @@ export class Workspace {
       }
     } finally {
       this.stopRequests.delete(id);
+      if (!this.disposed) this.save();
     }
     return this.detail(id);
   }
@@ -6181,6 +6277,7 @@ export class Workspace {
   /** Observe terminal events for known local turns before shutting down their server. */
   async prepareShutdown() {
     this.shuttingDown = true;
+    this.save();
     const turns = this.state.agents.flatMap((a) => {
       const handle = this.handles.get(a.id);
       return localCodex(a) &&

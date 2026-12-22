@@ -60,6 +60,8 @@ test("external MCP authenticates each SDK request and uses isolated workspace se
       assert: async (environment: { id: string } | undefined) => {
         if (environment?.id === "missing") throw new Error("fixture offline");
       },
+      directoryIdentities: async (_environment: unknown, paths: string[]) =>
+        paths,
     } as unknown as ProjectEnvironments,
     memberPresets: memberPresetsFixtureSync(dir),
     liveBodyLimitBytes: 4 * 1024 * 1024,

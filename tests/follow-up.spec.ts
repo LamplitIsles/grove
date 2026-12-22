@@ -466,11 +466,12 @@ test("an unconfirmed queue request can be checked after reload without sending a
         JSON.stringify({
           id: operation,
           text: "Check original operation",
-          imageIds: [],
+          userId: "fixture-user",
+          attachmentIds: [],
         }),
       );
       localStorage.setItem(
-        `${prefix}/composer/${agent}`,
+        `${prefix}/user/fixture-user/composer/${agent}`,
         "Check original operation",
       );
     },
@@ -724,3 +725,580 @@ test("a separate execution error remains visible while a queued message is uncon
     "Synthetic execution failure",
   );
 });
+
+test("two independent queue replicas catch up after disconnect and reload without resending", async ({
+  page,
+  browser,
+  request,
+  baseURL,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "queue-recovery" } });
+  const second = await browser.newContext({ baseURL, serviceWorkers: "block" });
+  try {
+    let pause = false;
+    let blocked = false;
+    let overlap = false;
+    const cursors: number[] = [];
+    await second.route("**/api/queue-sync?*", async (route) => {
+      const url = new URL(route.request().url());
+      const after = Number(url.searchParams.get("after"));
+      if (pause && after > 0) {
+        blocked = true;
+        return route.abort();
+      }
+      cursors.push(after);
+      // Replay the last committed event as the prefix of the catch-up page.
+      if (blocked && !overlap && after > 0) {
+        overlap = true;
+        url.searchParams.set("after", String(after - 1));
+        url.searchParams.set("wait", "0");
+        return route.continue({ url: url.href });
+      }
+      return route.continue();
+    });
+    const reader = await second.newPage();
+    for (const tab of [page, reader]) {
+      await tab.goto("/");
+      await tab
+        .getByRole("button", { name: "Open Streaming voice input Orc" })
+        .click();
+    }
+    const input = page.getByRole("textbox", {
+      name: "Message Orc",
+      exact: true,
+    });
+    const queue = reader.getByRole("region", { name: "Queued messages" });
+    await input.fill("First replicated entry");
+    await input.press("Tab");
+    await expect(queue).toContainText("First replicated entry");
+    pause = true;
+    await input.fill("Boundary entry");
+    await input.press("Tab");
+    await expect.poll(() => blocked).toBe(true);
+    await input.fill("Second replicated entry");
+    await input.press("Tab");
+    await expect(input).toHaveValue("");
+    await expect(queue).toContainText("First replicated entry");
+    await expect(queue).not.toContainText("Second replicated entry");
+    pause = false;
+    await expect(queue).toContainText("Second replicated entry", {
+      timeout: 15000,
+    });
+    await expect(queue).not.toContainText("Completed old follow-up");
+    await expect(
+      page.getByRole("region", { name: "Queued messages" }),
+    ).not.toContainText("Completed old follow-up");
+    expect(overlap).toBe(true);
+    cursors.length = 0;
+    await reader.reload();
+    await expect.poll(() => cursors.some((cursor) => cursor > 0)).toBe(true);
+    await expect(queue.locator(".follow-up-item")).toHaveCount(3);
+    await expect(queue).toContainText("First replicated entry");
+    await request.post("/fixture/change", { data: { complete: "completed" } });
+    await expect(queue.locator(".follow-up-item")).toHaveCount(2);
+    await expect(queue).toContainText("Second replicated entry");
+    const info = await (await request.get("/fixture/info")).json();
+    expect(
+      info.inputs.filter(
+        (i: { text: string }) => i.text === "First replicated entry",
+      ),
+    ).toHaveLength(1);
+    expect(
+      info.inputs.filter(
+        (i: { text: string }) => i.text === "Second replicated entry",
+      ),
+    ).toHaveLength(0);
+  } finally {
+    await second.close();
+  }
+});
+
+test("expiry hides the queue and reuses its replica while revocation retires it", async ({
+  page,
+  request,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "working" } });
+  const key = "flickgrove/queue-replica";
+  const binding = () =>
+    page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) ?? "null")?.storeId,
+      key,
+    );
+  let expired = false;
+  await page.context().route("**/api/queue-sync?*", (route) => {
+    if (!expired) return route.continue();
+    return route.fulfill({ status: 401, json: { error: "session_expired" } });
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Open Streaming voice input Orc" })
+    .click();
+  const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
+  const queue = page.getByRole("region", { name: "Queued messages" });
+  await input.fill("Persistent entry");
+  await input.press("Tab");
+  await expect(
+    queue.getByRole("button", { name: "Remove queued message" }),
+  ).toBeEnabled();
+  const original = await binding();
+  expect(original).toBeTruthy();
+  expired = true;
+  await input.fill("Before expiry");
+  await input.press("Tab");
+  await expect(input).toHaveCount(0);
+  expect(await binding()).toBe(original);
+  expired = false;
+  await page.reload();
+  await expect(queue).toContainText("Persistent entry");
+  expect(await binding()).toBe(original);
+  await page
+    .context()
+    .route("**/api/queue-sync?*", (route) =>
+      route.fulfill({ status: 401, json: { error: "session_revoked" } }),
+    );
+  await input.fill("Before revocation");
+  await input.press("Tab");
+  await expect(input).toHaveCount(0);
+  await expect.poll(binding).toBeUndefined();
+  await expectReplicaRemoved(page, original);
+});
+
+async function expectReplicaRemoved(page: Page, storeId: string) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async (id) => {
+          const root = await navigator.storage.getDirectory();
+          const dir = root as FileSystemDirectoryHandle & {
+            keys(): AsyncIterable<string>;
+          };
+          for await (const name of dir.keys())
+            if (name.startsWith("livestore-" + id + "@")) return true;
+          return false;
+        }, storeId),
+      { timeout: 15000 },
+    )
+    .toBe(false);
+}
+
+test("explicit sign-out hides the replica in a second tab and releases the stored queue", async ({
+  page,
+  request,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "working" } });
+  const context = page.context();
+  await context.route("**/api/auth/sign-out", (route) =>
+    route.fulfill({ status: 200, json: { success: true } }),
+  );
+  await page.goto("/");
+  const second = await context.newPage();
+  await second.goto("/");
+  for (const tab of [page, second])
+    await tab
+      .getByRole("button", { name: "Open Streaming voice input Orc" })
+      .click();
+  const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
+  await input.fill("Shared across tabs");
+  await input.press("Tab");
+  const queue = second.getByRole("region", { name: "Queued messages" });
+  await expect(queue).toContainText("Shared across tabs");
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Sign out?" })
+    .getByRole("button", { name: "Sign out", exact: true })
+    .click();
+  await expect(input).toHaveCount(0);
+  await expect(queue).toHaveCount(0);
+  expect(
+    await second.evaluate(() =>
+      localStorage.getItem("flickgrove/queue-replica"),
+    ),
+  ).toBeNull();
+});
+
+test("account switch isolates an old replica even when its first cleanup fails", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "working" } });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Open Streaming voice input Orc" })
+    .click();
+  const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
+  await input.fill("Already queued");
+  await input.press("Tab");
+  await expect(
+    page.getByRole("button", { name: "Remove queued message" }),
+  ).toBeEnabled();
+  const readScope = () =>
+    page.evaluate(() =>
+      JSON.parse(localStorage.getItem("flickgrove/queue-replica") ?? "null"),
+    );
+  const old = await readScope();
+  expect(old.userId).toBe("fixture-user");
+  const unowned = await page.evaluate((instanceId) => {
+    const prefix = `flickgrove/${location.origin}/follow-up/${encodeURIComponent(instanceId + ":orc")}/`;
+    localStorage.setItem(
+      `flickgrove/${location.origin}/user/fixture-user/composer/${instanceId}:orc`,
+      "Other account draft",
+    );
+    const records = [
+      {
+        id: "rejected",
+        userId: "fixture-user",
+        text: "Rejected by instance",
+        error: "Not accepted",
+        attachmentIds: [],
+      },
+      { id: "unattributed", text: "Unattributed draft", attachmentIds: [] },
+      {
+        id: "other-owner",
+        userId: "fixture-user",
+        text: "Other account draft",
+        attachmentIds: [],
+      },
+    ];
+    return records.map((item) => {
+      const key = prefix + item.id;
+      const value = JSON.stringify(item);
+      localStorage.setItem(key, value);
+      return { key, value };
+    });
+  }, old.instanceId);
+  await page.addInitScript(() => {
+    const remove = FileSystemDirectoryHandle.prototype.removeEntry;
+    FileSystemDirectoryHandle.prototype.removeEntry = async function (
+      name,
+      options,
+    ) {
+      if (
+        name.startsWith("livestore-grove-queue-") &&
+        !sessionStorage.getItem("cleanup-tried")
+      ) {
+        sessionStorage.setItem("cleanup-tried", name);
+        throw new DOMException("fixture lock", "InvalidStateError");
+      }
+      return remove.call(this, name, options);
+    };
+  });
+  await page
+    .context()
+    .addCookies([{ name: "fixture-alt", value: "true", url: baseURL! }]);
+  await page.reload();
+  await expect
+    .poll(async () => (await readScope())?.userId)
+    .toBe("fixture-alt");
+  expect((await readScope()).storeId).not.toBe(old.storeId);
+  await expect
+    .poll(() => page.evaluate(() => sessionStorage.getItem("cleanup-tried")))
+    .toContain(old.storeId);
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          (id) => localStorage.getItem("flickgrove/retired-queue/" + id),
+          old.storeId,
+        ),
+      { timeout: 15000 },
+    )
+    .toBeNull();
+  for (const { key, value } of unowned) {
+    expect(await page.evaluate((k) => localStorage.getItem(k), key)).toBe(
+      value,
+    );
+  }
+  // Both fixture users have independent access to the same conversation.
+  await expect(
+    page
+      .getByRole("region", { name: "Queued messages" })
+      .locator(".follow-up-item"),
+  ).toHaveCount(1);
+
+  await expect(input).toHaveValue("");
+  await page.context().clearCookies();
+  await page.reload();
+  await expect(input).toHaveValue("Other account draft");
+  const queue = page.getByRole("region", { name: "Queued messages" });
+  await expect(queue).toContainText("Rejected by instance");
+  await expect(queue).toContainText("Other account draft");
+  await expect(queue).not.toContainText("Unattributed draft");
+});
+
+test("lookup receipt bridges stalled pulls and a remount without Processing or replay", async ({
+  page,
+  request,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "working" } });
+  const gate = await holdQueueResponse(page);
+  let blocked = false,
+    resume = false;
+  await page.context().route("**/api/queue-sync?*", (route) => {
+    if (!resume && (blocked || route.request().url().includes("wait=1"))) {
+      blocked = true;
+      return route.abort();
+    }
+    return route.continue();
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Open Streaming voice input Orc" })
+    .click();
+  await expect.poll(() => blocked).toBe(true);
+  const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
+  const row = page
+    .locator(".follow-up-item")
+    .filter({ hasText: "Receipt bridge" });
+  await input.fill("Receipt bridge");
+  await input.press("Tab");
+  await expect.poll(gate.held).toBe(true);
+  await expect.poll(gate.lookupCount).toBeGreaterThan(0);
+  await expect(input).toHaveValue("");
+  await expect(row).toHaveCount(1);
+  await expect(row).not.toContainText("Processing");
+  await gate.release();
+  await page.reload();
+  await expect(row).toHaveCount(1);
+  await expect(row).not.toContainText("Processing");
+  resume = true;
+  await expect(
+    row.getByRole("button", { name: "Remove queued message" }),
+  ).toBeEnabled({ timeout: 15000 });
+  await expect(row).toHaveCount(1);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          Object.keys(localStorage).filter((k) => k.includes("/follow-up/"))
+            .length,
+      ),
+    )
+    .toBe(0);
+  const info = await (await request.get("/fixture/info")).json();
+  const detail = await (
+    await request.get(
+      `/fixture/agents/${encodeURIComponent(info.hub + ":orc")}`,
+    )
+  ).json();
+  expect(info.enqueueCount).toBe(1);
+  expect(detail.followUps).toHaveLength(1);
+});
+
+test("Chord revocation retires the binding before a delayed queue pull returns", async ({
+  page,
+  request,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "working" } });
+  const hold = Promise.withResolvers<void>();
+  let waiting = false;
+  await page.context().route("**/api/queue-sync?*", async (route) => {
+    if (!route.request().url().includes("wait=1")) return route.continue();
+    waiting = true;
+    await hold.promise;
+    await route
+      .fulfill({ status: 401, json: { error: "session_revoked" } })
+      .catch(() => {});
+  });
+  try {
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: "Open Streaming voice input Orc" })
+      .click();
+    await expect.poll(() => waiting).toBe(true);
+    const binding = () =>
+      page.evaluate(() => localStorage.getItem("flickgrove/queue-replica"));
+    expect(await binding()).toBeTruthy();
+    await request.post("/fixture/change", { data: { revokeChord: true } });
+    await expect(page.locator(".composer")).toHaveCount(0);
+    await expect.poll(binding).toBeNull();
+  } finally {
+    hold.resolve();
+  }
+});
+
+test("a delayed disconnect check cannot sign out a subsequent login", async ({
+  page,
+  request,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "working" } });
+  await page.goto("/");
+  const open = page.getByRole("button", {
+    name: "Open Streaming voice input Orc",
+  });
+  await open.click();
+  const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
+  const delayed = Promise.withResolvers<void>();
+  let held = false;
+  await page.route("**/api/auth/status", async (route) => {
+    if (held) return route.continue();
+    held = true;
+    await delayed.promise;
+    await route.fulfill({ json: { state: "signed_out" } });
+  });
+  try {
+    await request.post("/fixture/change", { data: { outage: true } });
+    await expect.poll(() => held).toBe(true);
+    await request.post("/fixture/change", { data: { outage: false } });
+    await expect(
+      page.getByRole("button", { name: "Stop Orc", exact: true }),
+    ).toBeEnabled();
+    await request.post("/fixture/change", { data: { revokeChord: true } });
+    await fixtureLogin(page);
+    await expect(input).toBeVisible();
+    const returned = page.waitForResponse("**/api/auth/status");
+    delayed.resolve();
+    await (await returned).finished();
+    await input.fill("Still signed in");
+    await expect(input).toHaveValue("Still signed in");
+  } finally {
+    delayed.resolve();
+  }
+});
+async function fixtureLogin(page: Page) {
+  const login = page.getByRole("button", { name: "Sign in with passkey" });
+  await expect(login).toBeVisible();
+  await page.route("**/api/auth/passkey/generate-authenticate-options", (r) =>
+    r.fulfill({ json: { challenge: "dGVzdA" } }),
+  );
+  await page.route("**/api/auth/passkey/verify-authentication", (r) =>
+    r.fulfill({ json: { success: true } }),
+  );
+  await page.evaluate(() => {
+    const bytes = new Uint8Array([1]).buffer;
+    Object.defineProperty(navigator.credentials, "get", {
+      value: async () => ({
+        id: "fixture",
+        type: "public-key",
+        rawId: bytes,
+        getClientExtensionResults: () => ({}),
+        response: {
+          clientDataJSON: bytes,
+          authenticatorData: bytes,
+          signature: bytes,
+        },
+      }),
+    });
+  });
+  await login.click();
+}
+
+test("a receipt across tabs unlocks both composers without replacing edits", async ({
+  page,
+  request,
+}) => {
+  await request.post("/fixture/reset", { data: { mode: "working" } });
+  const gate = await holdQueueResponse(page);
+  await gate.pauseLookups();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Open Streaming voice input Orc" })
+    .click();
+  const input = (tab: Page) =>
+    tab.getByRole("textbox", { name: "Message Orc", exact: true });
+  const queue = (tab: Page) =>
+    tab.getByRole("button", { name: "Queue for next turn" });
+  await input(page).fill("Shared receipt");
+  await input(page).press("Tab");
+  await expect.poll(gate.held).toBe(true);
+  const second = await page.context().newPage();
+  await second.goto("/");
+  await input(second).fill("New edit");
+  await expect(queue(second)).toBeDisabled();
+  await expect.poll(gate.lookupCount).toBeGreaterThanOrEqual(2);
+  await gate.release();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        Object.keys(localStorage).some((key) => key.includes("/follow-up/")),
+      ),
+    )
+    .toBe(false);
+  await gate.releaseLookups();
+  await input(page).fill("Another draft");
+  await expect(queue(page)).toBeEnabled();
+  await expect(queue(second)).toBeEnabled();
+  await expect(input(second)).toHaveValue("New edit");
+  expect((await (await request.get("/fixture/info")).json()).enqueueCount).toBe(
+    1,
+  );
+  await queue(second).click();
+  await expect(input(second)).toHaveValue("");
+  for (const tab of [page, second])
+    await expect(tab.locator(".follow-up-item")).toHaveCount(2);
+  expect((await (await request.get("/fixture/info")).json()).enqueueCount).toBe(
+    2,
+  );
+});
+
+for (const loginFirst of [false, true])
+  test(`late logout retires its original replica with re-login first = ${loginFirst}`, async ({
+    page,
+    request,
+  }) => {
+    await request.post("/fixture/reset", { data: { mode: "working" } });
+    const logout = Promise.withResolvers<void>(),
+      pull = Promise.withResolvers<void>();
+    let waiting = false,
+      held = false;
+    await page.context().route("**/api/queue-sync?*", async (route) => {
+      if (waiting || !route.request().url().includes("wait=1"))
+        return route.continue();
+      waiting = true;
+      await pull.promise;
+      await route.fulfill({
+        status: 401,
+        json: { error: "authentication_required" },
+      });
+    });
+    await page.route("**/api/auth/sign-out", async (route) => {
+      held = true;
+      await logout.promise;
+      await route.fulfill({ json: { success: true } });
+    });
+    const store = () =>
+      page.evaluate(
+        () =>
+          JSON.parse(localStorage.getItem("flickgrove/queue-replica") ?? "null")
+            ?.storeId,
+      );
+    try {
+      await page.goto("/");
+      await page
+        .getByRole("button", { name: "Open Streaming voice input Orc" })
+        .click();
+      await expect.poll(() => waiting).toBe(true);
+      const old = await store();
+      expect(old).toBeTruthy();
+      await page.getByRole("button", { name: "Sign out", exact: true }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: "Sign out", exact: true })
+        .click();
+      await expect.poll(() => held).toBe(true);
+      await request.post("/fixture/change", { data: { outage: true } });
+      pull.resolve();
+      await expect(page.locator(".auth-panel")).toBeVisible();
+      await request.post("/fixture/change", { data: { outage: false } });
+      let fresh: string | undefined;
+      if (loginFirst) {
+        await fixtureLogin(page);
+        await expect.poll(store).not.toBe(old);
+        await expect.poll(store).toBeTruthy();
+        fresh = await store();
+        await expect(page.locator(".composer")).toBeVisible();
+      }
+      const returned = page.waitForResponse("**/api/auth/sign-out");
+      logout.resolve();
+      await (await returned).finished();
+      await expect.poll(store).not.toBe(old);
+      if (loginFirst) {
+        await expect(page.locator(".composer")).toBeVisible();
+        expect(await store()).toBe(fresh);
+      } else expect(await store()).toBeUndefined();
+      await expectReplicaRemoved(page, old);
+    } finally {
+      logout.resolve();
+      pull.resolve();
+    }
+  });

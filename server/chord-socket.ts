@@ -31,6 +31,7 @@ export type SocketData = {
   auth?: import("./auth").GroveAuth;
   human?: import("./auth").HumanSession | null;
   authHeaders?: Headers;
+  authRevoked?: boolean;
   unbindAuth?: () => void;
   authExpiry?: ReturnType<typeof setTimeout>;
   app: HostService;
@@ -129,6 +130,8 @@ function connect(socket: ServerWebSocket<SocketData>) {
         let invoked = false;
         let member: string | undefined;
         try {
+          if (disposed || socket.data.authRevoked)
+            throw new Error("Authentication required");
           const call = args as { member: string; input: unknown };
           member = call.member;
           const { input } = call;
@@ -171,6 +174,8 @@ function connect(socket: ServerWebSocket<SocketData>) {
             const session =
               socket.data.authHeaders &&
               (await socket.data.auth.session(socket.data.authHeaders));
+            if (disposed || socket.data.authRevoked)
+              throw new Error("Authentication required");
             if (
               !session ||
               session.user.id !== principal.userId ||
@@ -222,7 +227,7 @@ function connect(socket: ServerWebSocket<SocketData>) {
             parsed,
             principal.userId,
           );
-          const value =
+          const presented =
             result &&
             typeof result === "object" &&
             "messages" in result &&
@@ -230,6 +235,14 @@ function connect(socket: ServerWebSocket<SocketData>) {
             "role" in result
               ? presentDetail(result as Detail)
               : result;
+          const value =
+            member === "enqueueFollowUp" ||
+            (member === "lookupFollowUp" && presented !== null)
+              ? {
+                  ...(presented as object),
+                  queueProgress: app.workspace.store.queueProgress(),
+                }
+              : presented;
           return { ok: true, value: jsonValue(value ?? null) };
         } catch (error) {
           return {
@@ -365,8 +378,14 @@ export const groveWebsocket = {
           if (
             human.user.id === userId &&
             (!sessionId || human.sessionId === sessionId)
-          )
-            socket.terminate();
+          ) {
+            if (socket.data.voice) socket.terminate();
+            else {
+              socket.data.authRevoked = true;
+              socket.close(4001, "session_revoked");
+              socket.data.channel?.dispose();
+            }
+          }
         },
       );
     }

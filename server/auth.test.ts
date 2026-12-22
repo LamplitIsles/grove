@@ -1137,7 +1137,63 @@ test("HTTP and WebSocket require a session and sign-out closes only its connecti
       claimToken: legacyRetry.claimToken,
     });
     expect(service.recovery(id, legacyRetry.operationId).text).toBe(legacyText);
-    expect((await call("/api/auth/sign-out", {}, [session])).status).toBe(200);
+    const lateOperation = await aliceClient.call<{ operationId: string }>(
+      "reserveSubmission",
+      { id },
+    );
+    const inputCount = runtime.inputs.length;
+    const checking = Promise.withResolvers<void>();
+    const resumeCheck = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    const originalSession = auth.session.bind(auth);
+    const heldSession = spyOn(auth, "session").mockImplementation(
+      async (headers) => {
+        if (headers.has("sec-websocket-key")) {
+          const session = await originalSession(headers);
+          checking.resolve();
+          await resumeCheck.promise;
+          try {
+            return session;
+          } finally {
+            checked.resolve();
+          }
+        }
+        return originalSession(headers);
+      },
+    );
+    const lateSend = aliceClient
+      .call("send", {
+        id,
+        text: "after revocation",
+        operationId: lateOperation.operationId,
+      })
+      .catch((error) => error);
+    try {
+      await checking.promise;
+      const revocation = new Promise<{ code: number; reason: string }>(
+        (resolve) =>
+          socket.addEventListener(
+            "close",
+            (event) => resolve({ code: event.code, reason: event.reason }),
+            { once: true },
+          ),
+      );
+      expect((await call("/api/auth/sign-out", {}, [session])).status).toBe(
+        200,
+      );
+      expect(await revocation).toEqual({
+        code: 4001,
+        reason: "session_revoked",
+      });
+      resumeCheck.resolve();
+      await checked.promise;
+      await Bun.sleep(10);
+      expect(await lateSend).toBeInstanceOf(Error);
+    } finally {
+      resumeCheck.resolve();
+      heldSession.mockRestore();
+    }
+    expect(runtime.inputs).toHaveLength(inputCount);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
     await expect(aliceClient.call("closeStatus", { id })).rejects.toThrow();
     expect(await bobClient.call<CloseStatus>("closeStatus", { id })).toEqual({

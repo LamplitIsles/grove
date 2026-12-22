@@ -300,7 +300,8 @@ for (const kind of ["answer", "follow-up"] as const) {
             JSON.stringify({
               id: "pending-queue",
               text: "Queued locally",
-              imageIds: [],
+              userId: "fixture-user",
+              attachmentIds: [],
             }),
           );
       },
@@ -387,7 +388,8 @@ test("an open confirmation updates for follow-up changes in another tab", async 
       JSON.stringify({
         id: "cross-tab-queue",
         text: "Queued locally",
-        imageIds: [],
+        userId: "fixture-user",
+        attachmentIds: [],
       }),
     );
   }, target);
@@ -456,7 +458,12 @@ test("a journal appearing just before confirmation is shown before close", async
     const key = `flickgrove/${location.origin}/follow-up/${encodeURIComponent(target)}/late-queue`;
     localStorage.setItem(
       key,
-      JSON.stringify({ id: "late-queue", text: "Pending", imageIds: [] }),
+      JSON.stringify({
+        id: "late-queue",
+        text: "Pending",
+        userId: "fixture-user",
+        attachmentIds: [],
+      }),
     );
   }, target);
   await page
@@ -496,7 +503,12 @@ test("a late queue is disclosed even when another outcome is already unknown", a
   await page.evaluate((target) => {
     localStorage.setItem(
       `flickgrove/${location.origin}/follow-up/${encodeURIComponent(target)}/late-queue`,
-      JSON.stringify({ id: "late-queue", text: "Pending", imageIds: [] }),
+      JSON.stringify({
+        id: "late-queue",
+        text: "Pending",
+        userId: "fixture-user",
+        attachmentIds: [],
+      }),
     );
   }, target);
   await page
@@ -553,46 +565,31 @@ test("a real delayed image queue adds its warning before close", async ({
   await page
     .getByRole("textbox", { name: "Message Orc" })
     .fill("Queued after confirmation opens");
-  await page.evaluate(() => {
-    const descriptor = Object.getOwnPropertyDescriptor(
-      IDBTransaction.prototype,
-      "oncomplete",
-    )!;
-    Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
-      configurable: true,
-      get: descriptor.get,
-      set(handler) {
-        descriptor.set!.call(
-          this,
-          function (this: IDBTransaction, event: Event) {
-            (window as any).resumeQueueStorage = () =>
-              handler.call(this, event);
-          },
-        );
-      },
-    });
-    (window as any).restoreQueueStorage = () =>
-      Object.defineProperty(IDBTransaction.prototype, "oncomplete", descriptor);
+  const release = Promise.withResolvers<void>();
+  let waiting = false;
+  await page.route("**/api/attachments/complete?*", async (route) => {
+    const response = await route.fetch();
+    waiting = true;
+    await release.promise;
+    await route.fulfill({ response });
   });
-  await page.getByRole("button", { name: "Queue for next turn" }).click();
-  await expect
-    .poll(() => page.evaluate(() => typeof (window as any).resumeQueueStorage))
-    .toBe("function");
-  await request.post("/fixture/change", { data: { finishActive: true } });
-  await expect(
-    page.getByRole("button", { name: "Queue for next turn" }),
-  ).toHaveCount(0);
-  await page.keyboard.press("Alt+KeyX");
-  await expect(page.getByRole("dialog")).toContainText(
-    "Unconfirmed work may still be running.",
-  );
-  await expect(page.getByRole("dialog")).not.toContainText(
-    "Queued messages will stay paused",
-  );
-  await page.evaluate(() => {
-    (window as any).restoreQueueStorage();
-    (window as any).resumeQueueStorage();
-  });
+  try {
+    await page.getByRole("button", { name: "Queue for next turn" }).click();
+    await expect.poll(() => waiting).toBe(true);
+    await request.post("/fixture/change", { data: { finishActive: true } });
+    await expect(
+      page.getByRole("button", { name: "Queue for next turn" }),
+    ).toHaveCount(0);
+    await page.keyboard.press("Alt+KeyX");
+    await expect(page.getByRole("dialog")).toContainText(
+      "Unconfirmed work may still be running.",
+    );
+    await expect(page.getByRole("dialog")).not.toContainText(
+      "Queued messages will stay paused",
+    );
+  } finally {
+    release.resolve();
+  }
   await expect.poll(() => heldEnqueue).toBe(true);
   await page
     .getByRole("button", { name: "Close session", exact: true })
