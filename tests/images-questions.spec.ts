@@ -757,7 +757,7 @@ test("virtual image recycling retains only an open viewer row, releases URLs and
   await transcript.evaluate((el) => {
     el.scrollTop = 0;
   });
-  await page.getByRole("button", { name: /earlier messages/i }).click();
+  await expect(transcript).toContainText("Row 0.");
   await expect(page.locator(".history-controls [role=status]")).toHaveCount(0);
   await page.getByRole("button", { name: "Jump to bottom" }).click();
   await page.locator(".message-image").click();

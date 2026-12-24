@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import type { Detail, Message } from "../src/contracts";
 import { ReadingCache } from "../src/reading-cache";
 import {
   retainTranscriptPositions,
@@ -65,126 +64,10 @@ class MemoryStorage implements Storage {
   }
 }
 const prefix = "flickgrove/http://fixture.invalid";
-const message = (id: string, text = id): Message => ({
-  id,
-  role: "user",
-  text,
-  at: 1,
-});
-function detail(id = "peer:orc"): Detail {
-  return {
-    id,
-    role: "orc",
-    project: { alias: "fixture", name: "Fixture", path: "/fixture" },
-    title: "Reading",
-    model: "fixture",
-    effort: "low",
-    serviceTier: "default",
-    state: "idle",
-    closed: false,
-    questions: [],
-    messages: [message("op")],
-    deliveries: [],
-  };
-}
-test("reading copies keep a bounded suffix and Worker identity without mutating online detail", () => {
-  const storage = new MemoryStorage(),
-    cache = new ReadingCache(storage, prefix);
-  const online = detail();
-  online.historyCursor = "native-cursor";
-  online.messages = [
-    message("old", "x".repeat(160_000)),
-    message("report"),
-    { ...message("recent"), role: "assistant", kind: "result" },
-  ];
-  online.deliveries = [
-    {
-      id: "report",
-      source: "worker",
-      reportingWorkerId: "peer:worker",
-      status: "sent",
-      text: "duplicate report",
-      at: 1,
-      questionIds: [],
-    },
-    {
-      id: "recent",
-      source: "user",
-      status: "sent",
-      text: "recent",
-      at: 2,
-      questionIds: [],
-    },
-    {
-      id: "failed",
-      source: "user",
-      status: "failed",
-      text: "recover me",
-      at: 3,
-      questionIds: [],
-    },
-  ];
-  const before = structuredClone(online);
-  cache.saveDetail(online);
-  const saved = cache.readDetail(online.id)!;
-  expect(saved.messages.map((m) => m.id)).toEqual(["report", "recent"]);
-  expect(saved.messages[1].kind).toBe("result");
-  expect(saved).not.toHaveProperty("historyCursor");
-  expect(
-    saved.deliveries.map((d) => [d.id, d.text, d.reportingWorkerId]),
-  ).toEqual([
-    ["report", "", "peer:worker"],
-    ["failed", "recover me", undefined],
-  ]);
-  expect(online).toEqual(before);
-  const raw = storage.getItem(`${prefix}/detail/${online.id}`)!;
-  expect(raw.length * 2).toBeLessThanOrEqual(256 * 1024);
-});
-test("aggregate byte budget evicts least recently accessed details across reloads", () => {
-  const storage = new MemoryStorage(),
-    cache = new ReadingCache(storage, prefix);
-  for (let i = 0; i < 12; i++) {
-    const value = detail(`peer:${i}`);
-    value.messages = [message("big", "x".repeat(110_000))];
-    cache.saveDetail(value);
-  }
-  expect(cache.readDetail("peer:0")).toBeNull();
-  expect(cache.readDetail("peer:11")).not.toBeNull();
-  expect(
-    [...storage.records].reduce(
-      (sum, [key, value]) => sum + (key.length + value.length) * 2,
-      0,
-    ),
-  ).toBeLessThanOrEqual(2 * 1024 * 1024);
-  const reloaded = new ReadingCache(storage, prefix);
-  expect(reloaded.readDetail("peer:11")).not.toBeNull();
-});
-test("authoritative closure prevents late details from reviving cache and isolates Peers and device data", () => {
-  const storage = new MemoryStorage(),
-    cache = new ReadingCache(storage, prefix);
-  for (const suffix of [
-    "composer/peer:closed",
-    "outgoing/peer%3Aclosed/op",
-    "accepted/peer%3Aclosed/op",
-    "peers",
-  ])
-    storage.setItem(`${prefix}/${suffix}`, "protected");
-  cache.saveDetail(detail("peer:closed"));
-  cache.saveDetail(detail("peer:open"));
-  cache.saveDetail(detail("other:closed"));
-  cache.prunePeer("peer", new Set(["peer:open"]));
-  cache.saveDetail(detail("peer:closed"));
-  expect(cache.readDetail("peer:closed")).toBeNull();
-  expect(cache.readDetail("peer:open")).not.toBeNull();
-  expect(cache.readDetail("other:closed")).not.toBeNull();
-  expect(
-    [...storage.records.values()].filter((v) => v === "protected"),
-  ).toHaveLength(4);
-});
 test("quota recovery reclaims only reading copies; unavailable storage never throws on cache writes", () => {
   const storage = new MemoryStorage(),
     cache = new ReadingCache(storage, prefix);
-  cache.saveDetail(detail());
+  cache.savePeerSnapshot("peer", [], 1);
   storage.setItem(`${prefix}/peers`, "credential");
   storage.quota = 400;
   expect(() =>
@@ -192,22 +75,10 @@ test("quota recovery reclaims only reading copies; unavailable storage never thr
   ).not.toThrow();
   expect(cache.readSnapshot()?.revision).toBe(1);
   expect(storage.getItem(`${prefix}/peers`)).toBe("credential");
-  expect(cache.readDetail("peer:orc")).toBeNull();
+  expect(cache.readPeerSnapshot("peer").lastSeen).toBeUndefined();
   storage.unavailable = true;
-  expect(() => cache.saveDetail(detail())).not.toThrow();
   expect(() => cache.savePeerSnapshot("peer", [], 1)).not.toThrow();
   expect(() =>
     cache.writeDevice(`${prefix}/outgoing/op`, "must persist"),
   ).toThrow();
-});
-test("obsolete oversized copies are reclaimed and one oversized message is not partially saved", () => {
-  const storage = new MemoryStorage();
-  storage.setItem(`${prefix}/detail/obsolete`, JSON.stringify(detail()));
-  const cache = new ReadingCache(storage, prefix);
-  expect(storage.getItem(`${prefix}/detail/obsolete`)).toBeNull();
-  const online = detail();
-  online.messages[0].text = "x".repeat(200_000);
-  cache.saveDetail(online);
-  expect(cache.readDetail(online.id)).toBeNull();
-  expect(online.messages[0].text).toHaveLength(200_000);
 });

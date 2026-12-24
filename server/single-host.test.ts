@@ -86,7 +86,7 @@ test("same-origin reading, media and voice ignore stale bearer credentials", asy
     [new File([bytes], "pixel.png", { type: "image/png" })],
   );
   for (const path of [
-    `/api/read/messages?agent=${agent.id}`,
+    `/api/read/questions?agent=${agent.id}`,
     `/api/images/${images[0].id}/original?agent=${agent.id}`,
     "/api/voice/capability",
   ]) {
@@ -291,7 +291,7 @@ test("proxy browser admission covers reading, media, preview and hostile evidenc
     "X-Grove-Peer": f.service.identity.id,
   };
   const paths = [
-    `/api/read/messages?agent=${agent.id}`,
+    `/api/read/questions?agent=${agent.id}`,
     `/api/images/${images[0].id}/original?agent=${agent.id}`,
     "/api/voice/capability",
     "/api/file-preview",

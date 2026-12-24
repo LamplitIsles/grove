@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import type { Agent, Detail, Human, Message } from "./contracts";
-  import type { ReadingDetail } from "./reading-cache";
   import { projectConversation } from "./conversation-projection";
   import { executionStatus } from "./execution-status";
   import { transcriptPositions } from "./transcript-state";
@@ -14,7 +13,7 @@
   import * as m from "./paraglide/messages";
 
   let { agent, detail, loading, error, cached, connected, agents, showAuthors, users }: {
-    agent: Agent; detail: Detail | ReadingDetail | null; loading: boolean; error: string; cached: boolean; connected: boolean; agents: Agent[]; showAuthors: boolean; users?: Human[];
+    agent: Agent; detail: Detail | null; loading: boolean; error: string; cached: boolean; connected: boolean; agents: Agent[]; showAuthors: boolean; users?: Human[];
   } = $props();
   const savedPosition = untrack(() => transcriptPositions.get(agent.id));
   const rows = $derived(projectConversation(detail?.messages ?? [], detail?.deliveries ?? []).slice(-25));

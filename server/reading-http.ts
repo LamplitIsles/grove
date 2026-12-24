@@ -21,23 +21,11 @@ export async function readingHttp(
     const project = p.get("project") ?? "";
     const cursor = p.get("cursor") ?? undefined;
     switch (url.pathname) {
-      case "/api/read/outline":
-        return respond(service.userMessageOutline(agent));
-      case "/api/read/window": {
-        const page = await service.agentMessageWindow(agent, {
-          operation: p.get("operation") ?? undefined,
-          cursor,
-          direction: p.get("direction") ?? undefined,
-        });
-        return respond({ ...page, messages: browserMessages(page.messages) });
-      }
       case "/api/read/messages": {
-        const page = agent
-          ? await service.agentHistory(agent, cursor)
-          : await service.historyMessages(project, thread, cursor);
-        const role = agent
-          ? (await service.detail(agent)).role
-          : (await service.historySession(project, thread)).role;
+        if (!project || !thread)
+          return respond({ error: "Project and thread required" }, 400);
+        const page = await service.historyMessages(project, thread, cursor);
+        const { role } = await service.historySession(project, thread);
         return respond(
           role === "orc"
             ? { ...page, messages: browserMessages(page.messages) }

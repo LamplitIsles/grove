@@ -70,9 +70,7 @@ test("close an unsent session after restart and reopening detail", async () => {
       runtime: secondRuntime,
       projects,
     });
-    await second
-      .synchronizeDetail(owner.id)
-      .catch(() => second!.detail(owner.id));
+    second.startTimeline();
     await second.reconcileSettings(owner.id).catch(() => {});
     expect(await second.closeTree(owner.id)).toEqual({
       closed: true,

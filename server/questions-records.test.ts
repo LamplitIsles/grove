@@ -83,7 +83,9 @@ test("native question/answer identity survives bounded HTTP history, reconnect a
   const thread = f.app.detail(a.id).threadId!;
   const qid = qualify(f.service.identity.id, a.id);
   const page = await (
-    await f.read("/messages?" + new URLSearchParams({ agent: qid }))
+    await f.read(
+      "/messages?" + new URLSearchParams({ project: "alpha", thread }),
+    )
   ).json();
   expect(encodedBytes(page)).toBeLessThanOrEqual(PAGE_BYTES);
   expect(
@@ -124,7 +126,6 @@ test("native question/answer identity survives bounded HTTP history, reconnect a
       )
     ).json(),
   ).toEqual([]);
-  await f.app.synchronizeDetail(a.id);
   expect(
     f.app.detail(a.id).messages.find((m) => m.id === "original-question")
       ?.questionItemId,

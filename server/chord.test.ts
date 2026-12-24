@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -437,9 +437,10 @@ test("two browser selections and rapid switching are independent; detail pushes 
   f.runtime.emit(b.id, { type: "completed", turnId, status: "completed" });
   await until(
     () =>
-      left?.details[bid]?.messages.some((m) => m.text === "Complete answer") ===
-      true,
+      left?.details[bid]?.state === "idle" &&
+      left.details[bid]?.deliveries.some((d) => d.id === workOp) === true,
   );
+  expect(left!.details[bid].messages).toEqual([]);
   expect(Object.keys(right!.details)).toEqual([bid]);
   await l.call("select", { ids: [] });
   await until(() => Object.keys(left!.details).length === 0);
@@ -472,6 +473,7 @@ test("independent clients share the durable FIFO and observe pending counts with
         .some(
           (event) =>
             event.sequence <= progress.head &&
+            "upsert" in event.change &&
             event.change.upsert.some(
               (row) => row.item.id === ["left", "right"][index],
             ),
@@ -551,6 +553,7 @@ test("independent clients share the durable FIFO and observe pending counts with
       .some(
         (event) =>
           event.sequence <= completed!.queueProgress.head &&
+          "remove" in event.change &&
           event.change.remove.includes(order[1]),
       ),
   ).toBe(true);
@@ -565,7 +568,7 @@ test("independent clients share the durable FIFO and observe pending counts with
   ]);
   expect(f.app.detail(agent.id).state).toBe("working");
 });
-test("large selected state updates and rehydrates over a real socket", async () => {
+test("real Chord view and command frames omit message bodies even after a live burst and reconnect", async () => {
   const f = fixture();
   const agent = await f.app.createOrc("alpha");
   await f.app.send(agent.id, "start", "view-start");
@@ -579,8 +582,7 @@ test("large selected state updates and rehydrates over a real socket", async () 
     })),
   );
   const id = qualify(f.service.identity.id, agent.id);
-  await f.service.synchronizeDetail(id);
-  const bytes: number[] = [];
+  const frames: string[] = [];
   const socket = () => {
     const ws = socketWithHeaders(
       f.origin.replace("http:", "ws:") + "/api/socket",
@@ -589,8 +591,7 @@ test("large selected state updates and rehydrates over a real socket", async () 
       },
     );
     ws.addEventListener("message", (event) => {
-      if (typeof event.data === "string")
-        bytes.push(new TextEncoder().encode(event.data).byteLength);
+      if (typeof event.data === "string") frames.push(event.data);
     });
     return ws;
   };
@@ -602,9 +603,7 @@ test("large selected state updates and rehydrates over a real socket", async () 
   );
   cleanups.push(() => client.close());
   await client.call("select", { ids: [id] });
-  await until(
-    () => latest?.details[id]?.messages.at(-1)?.id === "view-item-139",
-  );
+  await until(() => !!latest?.details[id]);
   for (let i = 0; i < 102; i++) {
     f.runtime.emit(agent.id, {
       type: "item",
@@ -617,12 +616,15 @@ test("large selected state updates and rehydrates over a real socket", async () 
       },
     });
   }
-  await until(
-    () =>
-      latest?.details[id]?.messages.some((item) => item.id === "burst-101") ===
-      true,
-  );
-  expect(Math.max(...bytes)).toBeLessThan(2 * 1024 * 1024);
+  expect(latest!.details[id].messages).toEqual([]);
+  const receipt = await client.call("enqueueFollowUp", {
+    id,
+    operationId: "wire-queue",
+    text: "queued",
+  });
+  expect(
+    enqueueFollowUpResultSchema.parse(receipt).queueProgress.head,
+  ).toBeGreaterThan(0);
   client.close();
   let hydrated: View | undefined;
   const fresh = await openGrove(
@@ -632,12 +634,14 @@ test("large selected state updates and rehydrates over a real socket", async () 
   );
   cleanups.push(() => fresh.close());
   await fresh.call("select", { ids: [id] });
-  await until(
-    () =>
-      hydrated?.details[id]?.messages.some(
-        (item) => item.id === "burst-101",
-      ) === true,
-  );
+  await until(() => !!hydrated?.details[id]);
+  expect(hydrated!.details[id].messages).toEqual([]);
+  await fresh.call("detail", { id });
+  const wire = frames.join("\n");
+  expect(wire).toContain("queueProgress");
+  expect(wire).not.toContain('"messages"');
+  expect(wire).not.toContain("Update 101");
+  expect(wire).not.toContain("view-item-139");
 });
 
 test("slow read and late result leave the socket and other calls alive", async () => {
@@ -660,7 +664,7 @@ test("slow read and late result leave the socket and other calls alive", async (
   expect(disconnected).toBe(0);
 });
 
-test("selection publishes cached detail while history loads and ignores late results after switching", async () => {
+test("selection is independent of native history loading", async () => {
   const f = fixture();
   const a = await f.app.createOrc("alpha"),
     b = await f.app.createOrc("beta");
@@ -675,18 +679,7 @@ test("selection publishes cached detail while history loads and ignores late res
       at: 1,
     },
   ]);
-  let gate = Promise.withResolvers<void>();
-  const read = runtime.historyMessages.bind(runtime);
-  let slowReads = 0,
-    completedReads = 0;
-  runtime.historyMessages = async (thread, cursor) => {
-    if (thread === a.threadId) {
-      slowReads++;
-      await gate.promise;
-      completedReads++;
-    }
-    return read(thread, cursor);
-  };
+  const reads = spyOn(runtime, "historyMessages");
   let view: View | undefined,
     offline = 0;
   const client = await f.client(
@@ -695,27 +688,13 @@ test("selection publishes cached detail while history loads and ignores late res
     80,
   );
   await client.call("select", { ids: [aid] });
-  await until(() => !!view?.details[aid] && slowReads === 1);
-  expect(
-    view?.details[aid]?.messages.some((m) => m.id === "native-after-restart"),
-  ).toBe(false);
-  gate.resolve();
-  await until(
-    () =>
-      view?.details[aid]?.messages.some(
-        (m) => m.id === "native-after-restart",
-      ) === true,
-  );
-  expect(runtime.inputs).toHaveLength(0);
-  expect(offline).toBe(0);
-  gate = Promise.withResolvers<void>();
-  await client.call("select", { ids: [aid] });
-  await until(() => slowReads === 2);
+  await until(() => !!view?.details[aid]);
+  expect(view!.details[aid].messages).toEqual([]);
   await client.call("select", { ids: [bid] });
   await until(() => !!view?.details[bid]);
-  gate.resolve();
-  await until(() => completedReads === 2);
   expect(view?.details[aid]).toBeUndefined();
+  expect(reads).not.toHaveBeenCalled();
+  expect(offline).toBe(0);
   await expect(
     client.call("select", { ids: ["foreign:missing"] }),
   ).rejects.toBeInstanceOf(RequestRejected);
@@ -991,8 +970,8 @@ test("failed submission deletion is owning-Peer durable, serialized and rejected
   await accepted;
   expect(await deleting).toBe("Only a rejected user submission can be deleted");
   expect(
-    (await fresh.call<Detail>("detail", { id })).messages.some(
-      (m) => m.clientId === acceptedOp,
+    (await fresh.call<Detail>("detail", { id })).deliveries.some(
+      (m) => m.id === acceptedOp && m.status === "sent",
     ),
   ).toBe(true);
   runtime.sendOverride = async () => {
@@ -1704,11 +1683,9 @@ test("member reports do not reach Orc Chord views while native notification lags
       .flatMap((d) => d.messages)
       .some((m) => m.text.includes("Report marker #150")),
   ).toBe(false);
-  expect(
-    (await client.call<Detail>("detail", { id })).messages.some((m) =>
-      m.text.includes("Report marker #150"),
-    ),
-  ).toBe(false);
+  expect(JSON.stringify(await client.call("detail", { id }))).not.toContain(
+    "Report marker #150",
+  );
   held[0]();
   await until(() =>
     f.app
@@ -1720,16 +1697,8 @@ test("member reports do not reach Orc Chord views while native notification lags
   const reconnected = await f.client();
   await reconnected.call("select", { ids: [id] });
   expect(
-    (await reconnected.call<Detail>("detail", { id })).messages.some((m) =>
-      m.text.includes("Report marker #150"),
-    ),
-  ).toBe(false);
-  const memberId = qualify(f.service.identity.id, worker.id);
-  expect(
-    (await reconnected.call<Detail>("detail", { id: memberId })).messages.some(
-      (m) => m.text.includes("task"),
-    ),
-  ).toBe(true);
+    JSON.stringify(await reconnected.call("detail", { id })),
+  ).not.toContain("Report marker #150");
   expect(
     f.runtime.inputs.filter(
       (i) => i.agentId === orc.id && i.text.includes("Report marker #150"),
@@ -1780,7 +1749,7 @@ test("browser hides member reports in every state while the raw ledger retains t
     expect(
       await client.call("lookup", { id, operationId: delivery.id }),
     ).toBeNull();
-  expect(detail.messages.some((m) => m.text.includes("report"))).toBe(false);
+  expect(detail.messages ?? []).toEqual([]);
   gate.resolve("owner-turn");
   await Promise.all([first, second]);
   f.runtime.sendOverride = async () => {
@@ -1889,11 +1858,9 @@ test("native report item arriving before send returns is hidden by its original 
         m.text.includes("Early item marker"),
       ),
     ).toBe(false);
-    expect(
-      (await client.call<Detail>("detail", { id })).messages.some(
-        (m) => m.id === "early-native",
-      ),
-    ).toBe(false);
+    expect(JSON.stringify(await client.call("detail", { id }))).not.toContain(
+      "early-native",
+    );
     expect(
       f.app.detail(orc.id).messages.find((m) => m.id === "early-native")
         ?.delivery?.source,
@@ -1927,12 +1894,7 @@ test("direct Orc questions remain visible to the browser", async () => {
       (q) => q.itemId === "direct-question" && q.state === "unanswered",
     ),
   ).toBe(true);
-  expect(
-    detail.messages.some(
-      (m) =>
-        m.id === "direct-question" && m.questionItemId === "direct-question",
-    ),
-  ).toBe(true);
+  expect(detail.messages ?? []).toEqual([]);
   const { operationId } = await client.call<{ operationId: string }>(
     "reserveSubmission",
     { id },
@@ -1998,7 +1960,7 @@ test("member delegated questions reach the Orc natively but not its browser", as
   await client.call("select", { ids: [id] });
   const browser = await client.call<Detail>("detail", { id });
   expect(browser.deliveries.some((d) => d.id === forwarded.id)).toBe(false);
-  expect(browser.messages.some((m) => m.clientId === forwarded.id)).toBe(false);
+  expect(browser.messages ?? []).toEqual([]);
   const history = await f.service.agentHistory(id);
   expect(history.messages.some((m) => m.clientId === forwarded.id)).toBe(true);
   await f.app.tool(owner, "worker_send", {

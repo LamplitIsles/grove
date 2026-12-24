@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import sharp from "sharp";
 import { fileURLToPath } from "node:url";
 import { sameDirectory } from "./directory";
 import {
@@ -353,50 +352,19 @@ export class PiRuntime implements Runtime {
     return (await this.historyThread(id)).title;
   }
   async historyMessages(id: string, cursor?: string): Promise<HistoryMessages> {
-    const page = await this.entryWindow(
-      id,
-      cursor ? { cursor, direction: "older" } : undefined,
-    );
-    return { messages: page.messages, nextCursor: page.olderCursor };
-  }
-  messageWindow(id: string, read: import("./runtime").WindowRead) {
-    return this.entryWindow(id, read);
-  }
-  private async entryWindow(
-    id: string,
-    read?: import("./runtime").WindowRead,
-  ): Promise<import("../src/contracts").MessageWindow> {
     return this.read(id, async (storage) => {
-      let anchor: number | undefined;
-      const direction = read && "direction" in read ? read.direction : "older";
-      if (read && "operation" in read) {
-        const receipt = await storage.submissionByRequest(
-          ROOT_CONVERSATION_ID,
-          read.operation,
-          BACKGROUND_CONTEXT,
-        );
-        if (!receipt?.entry)
-          throw new Error("This input has no readable native position");
-        anchor = receipt.entry;
-      } else if (read) {
-        anchor = Number(read.cursor);
-        if (!Number.isSafeInteger(anchor) || anchor! < 0)
-          throw new Error("Invalid native position");
-      }
+      const anchor = cursor ? Number(cursor) : undefined;
+      if (anchor !== undefined && (!Number.isSafeInteger(anchor) || anchor < 0))
+        throw Error("Invalid native position");
       const page = await storage.scanEntries(
         {
           conversationId: ROOT_CONVERSATION_ID,
-          order: direction === "older" ? "descending" : "ascending",
+          order: "descending",
           ...(anchor !== undefined
-            ? direction === "older"
-              ? {
-                  maxEntryId:
-                    anchor as import("@earendil-works/pi-durable").EntryId,
-                }
-              : {
-                  minEntryId:
-                    anchor as import("@earendil-works/pi-durable").EntryId,
-                }
+            ? {
+                maxEntryId:
+                  anchor as import("@earendil-works/pi-durable").EntryId,
+              }
             : {}),
         },
         100,
@@ -405,9 +373,7 @@ export class PiRuntime implements Runtime {
       );
       const messages: Message[] = [];
       const answerKinds = await piAnswerKinds(storage, page.items);
-      for (const entry of direction === "older"
-        ? [...page.items].reverse()
-        : page.items) {
+      for (const entry of [...page.items].reverse()) {
         if (
           ![
             "grove.input",
@@ -447,14 +413,12 @@ export class PiRuntime implements Runtime {
           )
           .entries() ?? []) {
           if (part.type !== "image") continue;
-          const bytes = Buffer.from(part.data, "base64"),
-            metadata = await sharp(bytes).metadata();
           images.push({
             id: `${entry.id}:${index}`,
             name: "Pi image",
-            width: metadata.width!,
-            height: metadata.height!,
-            bytes: bytes.length,
+            width: 1,
+            height: 1,
+            bytes: 0,
             mediaType: part.mimeType,
           });
         }
@@ -491,31 +455,13 @@ export class PiRuntime implements Runtime {
           ...(images.length ? { images } : {}),
         });
       }
-      const ordered = [...page.items].sort((a, b) => a.id - b.id);
-      const first = ordered[0]?.id,
-        last = ordered.at(-1)?.id;
-      const target =
-        read && "operation" in read
-          ? messages.find(
-              (m) => m.clientId === read.operation && m.role === "user",
-            )
-          : undefined;
-      if (read && "operation" in read && !target)
-        throw new Error("This input is not visible in native history");
+      const first = page.items.at(-1)?.id;
       return {
         messages,
-        olderCursor:
-          first !== undefined &&
-          first > 1 &&
-          (direction !== "older" || !!page.next || anchor !== undefined)
+        nextCursor:
+          first !== undefined && first > 1 && page.next
             ? String(first - 1)
             : null,
-        newerCursor:
-          last !== undefined &&
-          (direction === "older" ? anchor !== undefined : !!page.next)
-            ? String(last + 1)
-            : null,
-        target: target?.id,
       };
     });
   }

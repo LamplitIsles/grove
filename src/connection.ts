@@ -1,5 +1,4 @@
 import { readingCache } from "./api";
-import { historyCache } from "./history-cache";
 import type { Agent, Detail, Host, Snapshot, Settings } from "./contracts";
 import { openGrove, type GroveClient } from "./chord-client";
 import { settingsSchema, type Method, type View } from "./chord-contract";
@@ -223,7 +222,6 @@ export class LocalConnection {
       // must receive a fresh subscription before queued actions are enabled.
       for (const id of Object.keys(this.details))
         if (id.startsWith(link.config.id + ":")) delete this.details[id];
-      historyCache.reconnect(link.config.id);
       link.host.error = "Instance disconnected. Reconnecting automatically.";
       this.offline(link.config.id, revoked);
       this.publish();

@@ -1,10 +1,16 @@
+import { openGrove } from "../src/chord-client";
+import { timelineView, untilTimeline } from "./timeline-testing";
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Workspace } from "./workspace";
 import { WorkspaceStore } from "./workspace-store";
-import { FakeRuntime, fixtureProjects } from "./testing";
+import {
+  FakeRuntime,
+  fixtureProjects,
+  memberPresetsFixtureSync,
+} from "./testing";
 import { HostService } from "./hosts";
 import { GroveAuth } from "./auth";
 import { servePeer } from "./http";
@@ -60,6 +66,7 @@ async function openFixture(
     directory,
     runtime,
     projects: async () => fixtureProjects,
+    memberPresets: memberPresetsFixtureSync(directory),
   });
   cleanups.push(() => app.dispose());
   let origin = "";
@@ -265,7 +272,7 @@ test("two signed-in users share events while replica bindings stay user-specific
     expect(bob.userId).not.toBe(alice.userId);
     expect(bob.instanceId).toBe(alice.instanceId);
     expect(bob.generation).toBe(alice.generation);
-    expect(bob.events).toEqual(alice.events);
+    expect(bob.events.slice(0, alice.events.length)).toEqual(alice.events);
     expect(
       (await f.call("/api/auth/sign-out", f.session, "POST", {})).status,
     ).toBe(200);
@@ -341,7 +348,9 @@ test("authenticated queue pages wake, retain original cursors and revoke active 
     await Bun.sleep(30);
     const a = await f.app.createOrc("alpha");
     const page = (await (await pending).json()) as QueueSyncPage;
-    expect(page.events.at(-1)).toMatchObject({
+    expect(
+      page.events.filter((e) => "paused" in e.change).at(-1),
+    ).toMatchObject({
       sessionId: `${first.instanceId}:${a.id}`,
       change: { paused: false, upsert: [], remove: [] },
     });
@@ -360,7 +369,7 @@ test("authenticated queue pages wake, retain original cursors and revoke active 
     expect(queueSyncPageSchema.parse(second)).toEqual(second);
     expect(
       second.events
-        .flatMap((e) => e.change.upsert)
+        .flatMap((e) => ("upsert" in e.change ? e.change.upsert : []))
         .some((v) => v.item.id === "queue" && v.item.status === "waiting"),
     ).toBe(true);
     expect(second.events.every((e) => e.sequence > head)).toBe(true);
@@ -390,13 +399,15 @@ test("authenticated queue pages wake, retain original cursors and revoke active 
       missed.events.some(
         (event) =>
           event.sequence <= saved &&
+          "upsert" in event.change &&
           event.change.upsert.some((row) => row.item.id === "queue"),
       ),
     ).toBe(true);
     await Bun.sleep(50);
     expect(f.runtime.inputs).toHaveLength(priorInputs);
+    await untilTimeline(() => timelineView(f.app, a.id).status === "ready");
     const revoked = f.call(
-      `/api/queue-sync?after=${recovered.head}&wait=1`,
+      `/api/queue-sync?after=${f.app.store.queueProgress().head}&wait=1`,
       f.session,
       "GET",
       undefined,
@@ -592,6 +603,7 @@ test("legacy persisted queue initializes without replaying unknown or completed 
   try {
     const events = app.store.queueEventsAfter(0, 100);
     expect(events).toHaveLength(1);
+    if ("timeline" in events[0].change) throw Error("Expected queue change");
     expect(events[0].change.paused).toBe(true);
     expect(events[0].change.upsert.map((row) => row.item.id)).toEqual([
       "waiting",
@@ -669,11 +681,759 @@ test("Continue availability follows the pending Stop boundary", async () => {
     await stopping;
     expect(app.detail(a.id).canContinueFollowUps).toBe(true);
     expect(
-      app.store.queueEventsAfter(before, 100).at(-1)?.change.canContinue,
-    ).toBe(true);
+      app.store
+        .queueEventsAfter(before, 100)
+        .filter((e) => "canContinue" in e.change)
+        .at(-1)?.change,
+    ).toMatchObject({ canContinue: true });
     expect(runtime.inputs.map((input) => input.clientId)).toEqual(["first"]);
   } finally {
     app.dispose();
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("authenticated timeline backfills the selection first, deduplicates overlapping pages and preserves arrivals", async () => {
+  const f = await fixture();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const other = await f.app.createOrc("beta");
+    const a = await f.app.createOrc("alpha");
+    const id = a.id;
+    await f.app.send(id, "same", "one", undefined, f.auth.users()[0].id);
+    const turnId = f.app.detail(id).turnId!;
+    const items = f.runtime.historyItems.get(a.threadId!)!;
+    const older = Array.from({ length: 60 }, (_, i) => ({
+      role: "assistant" as const,
+      id: "old" + i,
+      text: "same",
+      at: 1,
+    }));
+    items.unshift(...older);
+    const calls: string[] = [];
+    const cursors: string[] = [];
+    const read = f.runtime.historyMessages.bind(f.runtime);
+    f.runtime.historyMessages = async (t, c) => {
+      calls.push(t);
+      if (c) cursors.push(c);
+      const page = await read(t, c);
+      if (t === a.threadId && !c) await gate.promise;
+      if (c && Number(c) > 0) page.messages.push(items[Number(c)]);
+      return page;
+    };
+    const qualified = f.service.identity.id + ":" + id;
+    f.service.prioritizeTimeline(qualified);
+    expect((await f.call("/api/queue-sync")).status).toBe(401);
+    expect(calls).toEqual([]);
+    const pull = async () =>
+      queueSyncPageSchema.parse(
+        await (await f.call("/api/queue-sync", f.session)).json(),
+      );
+    await Promise.all([pull(), pull()]);
+    await untilTimeline(() => calls.length > 0);
+    expect(calls).toEqual([a.threadId!]);
+    for (const [id2, phase] of [
+      ["p", "commentary"],
+      ["r", "final_answer"],
+    ]) {
+      f.runtime.emit(id, {
+        type: "item",
+        turnId,
+        item: { type: "agentMessage", id: id2, text: "same", phase },
+      });
+    }
+    f.runtime.emit(id, {
+      type: "item",
+      turnId,
+      item: {
+        type: "agentMessage",
+        id: "q",
+        text: "pick",
+        delivery: "async",
+        questions: [{ question: "which?" }],
+      },
+    });
+    await f.app.answerBatch(
+      id,
+      [{ questionId: "q:0", answer: "blue" }],
+      "answer",
+      f.auth.users()[0].id,
+    );
+    expect(timelineView(f.app, id).messages.map((m) => m.id)).toEqual([
+      "native-one",
+      "p",
+      "r",
+      "q",
+      "native-answer",
+    ]);
+    gate.resolve();
+    await untilTimeline(() => timelineView(f.app, other.id).status === "ready");
+    const view = timelineView(f.app, id);
+    expect(view.messages.map((m) => m.id)).toEqual(items.map((m) => m.id));
+    expect(new Set(view.positions).size).toBe(items.length);
+    expect(view.questions).toMatchObject([
+      { text: "which?", answer: "blue", state: "answered" },
+    ]);
+    expect(view.messages.slice(-4)).toMatchObject([
+      { kind: "progress" },
+      { kind: "result" },
+      { questionItemId: "q" },
+      {
+        author: { name: "Alice" },
+        delivery: { source: "question", questionIds: ["q:0"] },
+      },
+    ]);
+    expect(cursors).toEqual(["31", "1"]);
+    const page = await pull();
+    expect(
+      page.events
+        .filter(
+          (e) =>
+            "timeline" in e.change &&
+            e.change.timeline?.threadId === a.threadId,
+        )
+        .every((e) => e.sessionId === qualified),
+    ).toBe(true);
+    expect(JSON.stringify(page)).not.toContain(f.runtime.agents.get(id)!.token);
+    expect(f.runtime.inputs.map((i) => i.clientId)).toEqual(["one", "answer"]);
+  } finally {
+    gate.resolve();
+    f.close();
+  }
+});
+
+test("recovery after projection failure reads native pages without resubmission and retires every body on close", async () => {
+  const f = await fixture();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const a = await f.app.createOrc("alpha");
+    const items = Array.from({ length: 65 }, (_, i) => ({
+      id: "m" + i,
+      role: "assistant" as const,
+      text: "private-" + i,
+      at: 0,
+    }));
+    f.runtime.historyItems.set(a.threadId!, items);
+    const read = f.runtime.historyMessages.bind(f.runtime);
+    const open = spyOn(f.runtime, "open");
+    let fail = true;
+    f.runtime.historyMessages = async (t, c) => {
+      if (c && fail) {
+        fail = false;
+        f.app.store.sqlite.run(
+          "CREATE TRIGGER interrupt BEFORE INSERT ON queue_events BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        );
+      }
+      return read(t, c);
+    };
+    const pull = async () =>
+      queueSyncPageSchema.parse(
+        await (await f.call("/api/queue-sync", f.session)).json(),
+      );
+    await pull();
+    await untilTimeline(() => !fail);
+    expect(timelineView(f.app, a.id).messages).toHaveLength(30);
+    f.app.store.sqlite.run("DROP TRIGGER interrupt");
+    const head = f.app.store.queueProgress().head;
+    f.restart();
+    await pull();
+    await untilTimeline(() => timelineView(f.app, a.id).status === "ready");
+    expect(timelineView(f.app, a.id).messages.map((m) => m.id)).toEqual(
+      items.map((m) => m.id),
+    );
+    const recovered = f.app.store
+      .queueEventsAfter(head, 100)
+      .flatMap((e) =>
+        "timeline" in e.change ? (e.change.timeline?.upsert ?? []) : [],
+      );
+    expect(recovered).toHaveLength(35);
+    const before = await pull();
+    let pending = false;
+    f.runtime.historyMessages = async (t, c) => {
+      pending = true;
+      await gate.promise;
+      return read(t, c);
+    };
+    f.service.prioritizeTimeline(before.instanceId + ":" + a.id);
+    await untilTimeline(() => pending);
+    expect(open).not.toHaveBeenCalled();
+    await f.app.closeTree(a.id);
+    gate.resolve();
+    await Bun.sleep(15);
+    const after = await pull();
+    expect(after.events.map((e) => e.sequence)).toEqual(
+      Array.from({ length: after.head }, (_, i) => i + 1),
+    );
+    expect(
+      after.events.some(
+        (e) =>
+          e.sequence > before.head &&
+          "timeline" in e.change &&
+          e.change.timeline === null,
+      ),
+    ).toBe(true);
+    expect(after.events.some((e) => "paused" in e.change)).toBe(true);
+    expect(JSON.stringify(after)).not.toContain("private-");
+    expect(timelineView(f.app, a.id).messages).toHaveLength(0);
+    expect(f.runtime.inputs).toHaveLength(0);
+    expect(
+      (await f.app.historyMessages("alpha", a.threadId!)).messages.at(-1)?.text,
+    ).toBe("private-64");
+  } finally {
+    gate.resolve();
+    f.close();
+  }
+});
+
+test("an Orc hides member reports while the member timeline retains its own visible input", async () => {
+  const f = await fixture();
+  try {
+    const a = await f.app.createOrc("alpha");
+    const owner = f.runtime.agents.get(a.id)!.token;
+    const worker = (await f.app.tool(owner, "worker_start", {
+      project: "alpha",
+      title: "member",
+      spec: "fixture",
+      message: "member input",
+    })) as { id: string };
+    const token = f.runtime.agents.get(worker.id)!.token;
+    await f.app.tool(token, "worker_report", { message: "hidden report" });
+    await f.call("/api/queue-sync", f.session);
+    await untilTimeline(() =>
+      [a, worker].every((v) => timelineView(f.app, v.id).status === "ready"),
+    );
+    const page = queueSyncPageSchema.parse(
+      await (await f.call("/api/queue-sync", f.session)).json(),
+    );
+    expect(JSON.stringify(page)).not.toContain("hidden report");
+    expect(JSON.stringify(page)).not.toContain(token);
+    expect(
+      timelineView(f.app, worker.id).messages.some((m) =>
+        m.text.includes("member input"),
+      ),
+    ).toBe(true);
+  } finally {
+    f.close();
+  }
+});
+
+test("provisional replacements use only operation identity and only positive native evidence confirms an unknown command", async () => {
+  const f = await fixture();
+  try {
+    const open = f.runtime.open.bind(f.runtime);
+    f.runtime.open = (agent, notify) =>
+      open(agent, (e) => {
+        if (e.type !== "item" || e.item.type !== "userMessage") notify(e);
+      });
+    const a = await f.app.createOrc("alpha");
+    const view = () => timelineView(f.app, a.id);
+    const pull = async () =>
+      queueSyncPageSchema.parse(
+        await (await f.call("/api/queue-sync", f.session)).json(),
+      );
+    await pull();
+    await untilTimeline(() => view().status === "ready");
+    await f.app.send(a.id, "equal", "aa");
+    await f.app.send(a.id, "equal", "bb");
+    const provisional = view();
+    expect(provisional.messages.map((m) => m.provisional)).toEqual([
+      true,
+      true,
+    ]);
+    f.runtime.sendOverride = async () => {
+      throw Error("unknown");
+    };
+    await f.app.send(a.id, "equal", "unknown");
+    expect(f.app.lookup(a.id, "unknown")).toBeNull();
+    const items = f.runtime.historyItems.get(a.threadId!)!;
+    items.push({
+      id: "native-unknown",
+      clientId: "unknown",
+      role: "user",
+      text: "equal",
+      at: 1,
+    });
+    const qualified = f.service.identity.id + ":" + a.id;
+    const read = f.runtime.historyMessages.bind(f.runtime);
+    f.runtime.historyMessages = async () => {
+      throw Error("unavailable");
+    };
+    f.service.prioritizeTimeline(qualified);
+    await untilTimeline(() => view().status === "error");
+    expect(view().messages).toEqual(provisional.messages);
+    f.runtime.historyMessages = read;
+    f.service.prioritizeTimeline(qualified);
+    await untilTimeline(() => view().status === "ready");
+    expect(view().messages.map((m) => m.id)).toEqual(items.map((m) => m.id));
+    expect(view().positions.slice(0, 2)).toEqual(provisional.positions);
+    expect(f.app.lookup(a.id, "unknown")?.state).toBe("accepted");
+    expect(f.runtime.inputs.map((i) => i.clientId)).toEqual([
+      "aa",
+      "bb",
+      "unknown",
+    ]);
+  } finally {
+    f.close();
+  }
+});
+
+test("a user notification after completion corrects the published order from the native page", async () => {
+  const f = await fixture();
+  try {
+    const a = await f.app.createOrc("alpha");
+    await f.app.send(a.id, "start", "initial");
+    const turnId = f.app.detail(a.id).turnId!;
+    f.runtime.emit(a.id, {
+      type: "item",
+      turnId,
+      item: { id: "reply", type: "agentMessage", text: "equal" },
+    });
+    f.runtime.emit(a.id, { type: "completed", turnId, status: "completed" });
+    await f.call("/api/queue-sync", f.session);
+    const view = () => timelineView(f.app, a.id);
+    await untilTimeline(() => view().status === "ready");
+    const user = {
+      id: "late",
+      role: "user" as const,
+      text: "equal",
+      turnId,
+      at: 1,
+    };
+    f.runtime.historyItems.get(a.threadId!)!.splice(1, 0, user);
+    f.runtime.emit(a.id, {
+      type: "item",
+      turnId,
+      item: { id: user.id, type: "userMessage", text: user.text },
+    });
+    await untilTimeline(() => f.app.detail(a.id).messages[1]?.id === user.id);
+    expect(view().messages.map((m) => m.id)).toEqual([
+      "native-initial",
+      "late",
+      "reply",
+    ]);
+  } finally {
+    f.close();
+  }
+});
+
+test("accepted provisional input is sought past the latest anchor only while selected, including after reselection", async () => {
+  const f = await fixture();
+  let client: Awaited<ReturnType<typeof openGrove>> | undefined;
+  try {
+    client = await openGrove(
+      socketWithHeaders(`ws://127.0.0.1:${f.port}/api/socket`, {
+        Host: `localhost:${f.port}`,
+        Origin: f.origin,
+        Cookie: f.session,
+      }),
+      () => {},
+      () => {},
+    );
+    const open = f.runtime.open.bind(f.runtime);
+    f.runtime.open = (agent, notify) =>
+      open(agent, (e) => {
+        if (e.type !== "item" || e.item.type !== "userMessage") notify(e);
+      });
+    const a = await f.app.createOrc("alpha");
+    const id = f.service.identity.id + ":" + a.id;
+    const view = () => timelineView(f.app, a.id);
+    await f.app.send(a.id, "late", "original");
+    const items = f.runtime.historyItems.get(a.threadId!)!;
+    const deferred = items.shift()!;
+    for (let i = 0; i < 65; i++)
+      items.push({ id: "later" + i, role: "assistant", text: "late", at: 1 });
+    const reads = spyOn(f.runtime, "historyMessages");
+    await f.call("/api/queue-sync", f.session);
+    await untilTimeline(() => view().status === "ready");
+    expect(
+      view().messages.filter((m) => m.clientId === "original"),
+    ).toMatchObject([{ provisional: true }]);
+    expect(f.app.lookup(a.id, "original")?.state).toBe("accepted");
+    await client.call("select", { ids: [id] });
+    await untilTimeline(() => reads.mock.calls.length >= 6);
+    await client.call("select", { ids: [] });
+    const left = reads.mock.calls.length;
+    await Bun.sleep(650);
+    expect(reads.mock.calls.length).toBe(left);
+    await client.call("select", { ids: [id] });
+    await untilTimeline(() => reads.mock.calls.length >= left + 3);
+    // No callback, publication hint, or new completed event after this point.
+    items.unshift(deferred);
+    await untilTimeline(() =>
+      view().messages.some((m) => m.id === deferred.id),
+    );
+    const ready = view();
+    expect(ready.messages.map((m) => m.id)).toEqual(items.map((m) => m.id));
+    expect(
+      ready.messages.filter((m) => m.clientId === "original"),
+    ).toHaveLength(1);
+    const caughtUp = reads.mock.calls.length;
+    await Bun.sleep(1100);
+    expect(reads.mock.calls.length).toBe(caughtUp);
+    expect(f.runtime.inputs.map((i) => i.clientId)).toEqual(["original"]);
+  } finally {
+    client?.close();
+    f.close();
+  }
+});
+
+test("a receipt without a retained provisional row repairs order across earlier page boundaries after restart", async () => {
+  const f = await fixture();
+  try {
+    const a = await f.app.createOrc("alpha");
+    await f.app.send(a.id, "late", "original");
+    const items = f.runtime.historyItems.get(a.threadId!)!;
+    const deferred = items.shift()!;
+    f.runtime.emit(a.id, {
+      type: "completed",
+      turnId: f.app.detail(a.id).turnId!,
+      status: "completed",
+    });
+    for (let i = 0; i < 125; i++)
+      items.push({ id: "m" + i, role: "assistant", text: "late", at: 1 });
+    f.restart();
+    const view = () => timelineView(f.app, a.id);
+    const release = f.service.prioritizeTimeline(
+      f.service.identity.id + ":" + a.id,
+    );
+    await f.call("/api/queue-sync", f.session);
+    await untilTimeline(() => view().status === "ready");
+    expect(view().messages).toHaveLength(125);
+    items.splice(90, 0, deferred);
+    await untilTimeline(() => view().messages.length === 126);
+    await untilTimeline(() => new Set(view().positions).size === 126);
+    release();
+    const final = view();
+    expect(new Set(final.positions).size).toBe(126);
+    expect(final.messages.map((m) => m.id)).toEqual(items.map((m) => m.id));
+    expect(f.runtime.inputs).toHaveLength(1);
+  } finally {
+    f.close();
+  }
+});
+
+test("select repairs missing questions during a history read without republishing unchanged records", async () => {
+  const f = await fixture(),
+    gate = Promise.withResolvers<void>();
+  try {
+    let owner!: import("./runtime").RuntimeAgent;
+    const open = f.runtime.open.bind(f.runtime);
+    f.runtime.open = (a, notify) => {
+      owner = a;
+      return open(a, notify);
+    };
+    const a = await f.app.createOrc("alpha");
+    const id = f.service.identity.id + ":" + a.id;
+    const view = () => timelineView(f.app, a.id);
+    await f.call("/api/queue-sync", f.session);
+    await untilTimeline(() => view().status === "ready");
+    const reading = Promise.withResolvers<void>();
+    f.runtime.historyMessages = async () => {
+      reading.resolve();
+      await gate.promise;
+      return { messages: [], nextCursor: null };
+    };
+    const leave = f.service.prioritizeTimeline(id);
+    await reading.promise;
+    // Model a committed business change whose publication was missed.
+    owner.questions.push({
+      id: "item:0",
+      itemId: "item",
+      title: "Choice",
+      text: "Which?",
+      options: [{ label: "A" }],
+      index: 0,
+      state: "unanswered",
+      at: 1,
+    });
+    f.app.store.flush();
+    expect(view().questions).toEqual([]);
+    leave();
+    const retry = f.service.prioritizeTimeline(id);
+    await untilTimeline(() => view().questions.length === 1);
+    expect(view().questions).toEqual(f.app.questionHistory(a.id));
+    retry();
+    const head = f.app.store.queueProgress().head;
+    f.service.prioritizeTimeline(id)();
+    expect(f.app.store.queueProgress().head).toBe(head);
+    expect(f.runtime.inputs).toHaveLength(0);
+  } finally {
+    gate.resolve();
+    f.close();
+  }
+});
+
+for (const backend of ["codex", "pi"] as const) {
+  const title = `${backend} native image refs survive cold sync, offline progress and replay`;
+  test(
+    title,
+    async () => {
+      if (backend === "pi" && !process.env.GROVE_TIMELINE_CHILD) {
+        const home = mkdtempSync(join(tmpdir(), "grove-pi-timeline-"));
+        try {
+          const child = Bun.spawn(
+            [process.execPath, "test", import.meta.path, "-t", title],
+            {
+              env: {
+                PATH: process.env.PATH,
+                HOME: home,
+                CODEX_HOME: join(home, "codex"),
+                PI_CODING_AGENT_DIR: join(home, "pi"),
+                GROVE_TIMELINE_CHILD: "1",
+              },
+              stdout: "inherit",
+              stderr: "inherit",
+            },
+          );
+          expect(await child.exited).toBe(0);
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+        return;
+      }
+      const f = await fixture(),
+        pause = Promise.withResolvers<void>();
+      let reader:
+        | import("./codex").CodexRuntime
+        | import("./pi").PiRuntime
+        | undefined;
+      try {
+        const { mkdir, writeFile, readFile } = await import("node:fs/promises");
+        const { default: sharp } = await import("sharp");
+        const png = await sharp({
+          create: { width: 9, height: 6, channels: 3, background: "blue" },
+        })
+          .png()
+          .toBuffer();
+        const thread = crypto.randomUUID();
+        const texts = Array.from({ length: 105 }, (_, i) =>
+          i % 3 ? "same" : `Message ${i}`,
+        );
+        const ids: string[] = [];
+        if (backend === "pi") {
+          const { PiRuntime } = await import("./pi");
+          const { openPiStorage } = await import("./pi-storage");
+          const { createSession, ROOT_CONVERSATION_ID } =
+            await import("@earendil-works/pi-durable");
+          const { BACKGROUND_CONTEXT: ctx } =
+            await import("@earendil-works/chord/context");
+          const agentDir = process.env.PI_CODING_AGENT_DIR!,
+            dir = join(agentDir, "grove-durable");
+          await mkdir(dir, { recursive: true });
+          const storage = await openPiStorage(join(dir, thread + ".sqlite")),
+            session = createSession(storage);
+          try {
+            await storage.commit(
+              [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }],
+              ctx,
+            );
+            await session.commit(async (tx) => {
+              for (const [i, text] of texts.entries()) {
+                const entry = await tx.appendEntry(ROOT_CONVERSATION_ID, {
+                  kind: "grove.input",
+                  data: { operation: "op" + i },
+                  model: [
+                    {
+                      role: "user",
+                      timestamp: i,
+                      content: [
+                        { type: "text", text },
+                        ...([2, 101].includes(i)
+                          ? [
+                              {
+                                type: "image" as const,
+                                mimeType: "image/png",
+                                data:
+                                  i === 2 ? png.toString("base64") : "bad-data",
+                              },
+                            ]
+                          : []),
+                      ],
+                    },
+                  ],
+                });
+                ids.push(String(entry.id));
+              }
+            }, ctx);
+          } finally {
+            await session.close(ctx);
+          }
+          reader = new PiRuntime({
+            agentDir,
+            tool: async () => {
+              throw Error("unexpected tool");
+            },
+          });
+        } else {
+          const { CodexRuntime } = await import("./codex");
+          const path = join(f.directory, "private-image.png");
+          await writeFile(path, png);
+          await writeFile(
+            join(f.directory, ".fake-app-server-control.json"),
+            JSON.stringify({
+              historyItems: texts.map((text, i) => {
+                const id = "item" + i;
+                ids.push(id);
+                return {
+                  turnId: "turn",
+                  item: {
+                    id,
+                    type: "userMessage",
+                    clientId: "op" + i,
+                    content: [
+                      { type: "text", text, text_elements: [] },
+                      ...([2, 101].includes(i)
+                        ? [
+                            {
+                              type: "localImage",
+                              path: i === 2 ? path : path + ".unavailable",
+                            },
+                          ]
+                        : []),
+                    ],
+                  },
+                };
+              }),
+            }),
+          );
+          reader = new CodexRuntime({
+            cwd: f.directory,
+            origin: () => f.origin,
+            codexPath: join(import.meta.dir, "../tests/fake-codex.mjs"),
+            env: {
+              ...Object.fromEntries(
+                Object.keys(process.env).map((k) => [k, undefined]),
+              ),
+              PATH: process.env.PATH,
+              HOME: f.directory,
+              CODEX_HOME: join(f.directory, "codex"),
+              FAKE_SERVER_ROOT: f.directory,
+            },
+          });
+        }
+        // Only native reads use the real adapter. No native execution handle.
+        f.app.store.track(
+          {
+            id: "cold",
+            threadId: thread,
+            backend,
+            project: fixtureProjects[0],
+            role: "orc",
+            title: "cold",
+            model: "sol",
+            effort: "medium",
+            serviceTier: "default",
+            token: "fixture",
+            closed: false,
+            state: "idle",
+            messages: [],
+            questions: [],
+            deliveries: [],
+          },
+          true,
+        );
+        f.app.store.flush();
+        const native = reader;
+        let originals = 0;
+        f.runtime.historyMessages = async (t, c) => {
+          if (c) await pause.promise;
+          return native.historyMessages(t, c);
+        };
+        Object.assign(f.runtime, {
+          historyImage: async (t: string, id: string) => {
+            originals++;
+            if (originals === 1) throw Error("temporarily unavailable");
+            return native.historyImage(t, id);
+          },
+        });
+        f.restart();
+        const pull = async (previous?: QueueSyncPage) =>
+          queueSyncPageSchema.parse(
+            await (
+              await f.call(
+                "/api/queue-sync?after=" +
+                  (previous?.events.at(-1)?.sequence ?? 0),
+                f.session,
+                "GET",
+                undefined,
+                previous ? binding(previous) : {},
+              )
+            ).json(),
+          );
+        await pull();
+        const view = () => timelineView(f.app, "cold");
+        await untilTimeline(() => view().messages.length === 100);
+        const first = await pull();
+        expect(view().status).toBe("loading");
+        pause.resolve();
+        await untilTimeline(() => view().status === "ready");
+        const resumed = await pull(first);
+        const replay = (events: QueueSyncPage["events"]) =>
+          events
+            .flatMap((e) =>
+              "timeline" in e.change ? (e.change.timeline?.upsert ?? []) : [],
+            )
+            .sort((a, b) => a.position - b.position)
+            .map((r) => r.item);
+        const rows = replay([...first.events, ...resumed.events]);
+        expect(rows.map((m) => m.id)).toEqual(ids);
+        expect(rows.map((m) => m.text)).toEqual(texts);
+        expect(rows).toEqual(view().messages);
+        expect(rows.filter((m) => m.images?.length)).toHaveLength(2);
+        const ref = rows[2].images![0];
+        expect(ref.id).toMatch(/^[0-9a-f]{64}$/);
+        expect(ref.availability).toBeUndefined();
+        expect(JSON.stringify(rows)).not.toContain("private-image.png");
+        expect(originals).toBe(0);
+        f.restart();
+        expect(view().messages).toEqual(rows);
+        expect(replay((await pull()).events)).toEqual(rows);
+        expect(originals).toBe(0);
+        const get = (image: string, kind: string, session = f.session) =>
+          f.call(
+            `/api/images/${image}/${kind}?agent=${first.instanceId}:cold`,
+            session,
+            "GET",
+            undefined,
+            { "X-Grove-Peer": first.instanceId },
+          );
+        expect((await get(ref.id, "original", "")).ok).toBe(false);
+        expect(originals).toBe(0);
+        expect((await get(ref.id, "preview")).status).toBe(404);
+        const preview = await get(ref.id, "preview");
+        expect(preview.headers.get("content-type")).toBe("image/webp");
+        expect(
+          (await sharp(Buffer.from(await preview.arrayBuffer())).metadata())
+            .width,
+        ).toBe(9);
+        expect(
+          Buffer.from(await (await get(ref.id, "original")).arrayBuffer()),
+        ).toEqual(png);
+        expect((await get(rows[101].images![0].id, "original")).status).toBe(
+          404,
+        );
+        expect(view().messages).toEqual(rows);
+        expect(originals).toBe(4);
+        expect(f.runtime.inputs).toHaveLength(0);
+        if (backend === "codex")
+          expect(
+            await readFile(
+              join(f.directory, ".fake-app-server-requests.jsonl"),
+              "utf8",
+            ),
+          ).not.toMatch(/"(thread\/(start|resume)|turn\/(start|steer))"/);
+        console.log(
+          backend,
+          "native timeline",
+          rows.length,
+          "rows, 2 opaque image refs, 0 eager reads, 0 sends",
+        );
+      } finally {
+        pause.resolve();
+        await reader?.close();
+        f.close();
+      }
+    },
+    15000,
+  );
+}

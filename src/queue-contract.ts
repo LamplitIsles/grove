@@ -1,3 +1,4 @@
+import { timelineChangeSchema } from "./timeline-contract";
 import { z } from "zod";
 import { deliverySchema, detailSchema } from "./chord-contract";
 
@@ -14,6 +15,16 @@ export const lookupFollowUpResultSchema = deliverySchema
   .nullable();
 export type LookupFollowUpResult = z.infer<typeof lookupFollowUpResultSchema>;
 export type QueueProgress = z.infer<typeof queueProgressSchema>;
+export const queueChangeSchema = z
+  .object({
+    paused: z.boolean(),
+    canContinue: z.boolean(),
+    upsert: z.array(
+      z.object({ position: cursor, item: deliverySchema }).strict(),
+    ),
+    remove: z.array(identity),
+  })
+  .strict();
 export const queueSyncPageSchema = z
   .object({
     instanceId: identity,
@@ -26,16 +37,7 @@ export const queueSyncPageSchema = z
         .object({
           sequence: cursor.positive(),
           sessionId: identity,
-          change: z
-            .object({
-              paused: z.boolean(),
-              canContinue: z.boolean(),
-              upsert: z.array(
-                z.object({ position: cursor, item: deliverySchema }).strict(),
-              ),
-              remove: z.array(identity),
-            })
-            .strict(),
+          change: z.union([queueChangeSchema, timelineChangeSchema]),
         })
         .strict(),
     ),

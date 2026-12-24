@@ -222,8 +222,6 @@ test("real Bun migrator converts all durable roles, envelopes and order atomical
     stop: { turnId: "unknown", status: "unknown" },
     closeRequest: { reason: "wait" },
     orcPromptSnapshot: "captured",
-    readingRevision: 88,
-    historyCursor: "old",
     workingSince: 100,
     messages: [
       { id: "omitted", role: "assistant", text: "Do not import body", at: 1 },
@@ -335,9 +333,7 @@ test("real Bun migrator converts all durable roles, envelopes and order atomical
     researcherSnapshot: researcher.researcherSnapshot,
   });
   expect(loaded.messages).toEqual([]);
-  expect(loaded.readingRevision).toBeUndefined();
   expect(loaded.workingSince).toBeUndefined();
-  expect(loaded.historyCursor).toBeUndefined();
   expect(
     db.sqlite
       .query("SELECT name FROM sqlite_master WHERE name='workspace'")
@@ -595,7 +591,7 @@ test("NULL delegated answers use immutable delivery text while explicit empty an
     projects: async () => fixtureProjects,
   });
   cleanup.push(() => app.dispose());
-  await app.synchronizeDetail("owner");
+  await app.agentHistory("owner");
   expect(app.questionHistory("owner").map((q) => q.answer)).toEqual([
     "delegated body",
     "",
@@ -729,7 +725,7 @@ test("native confirmation and question answers roll back together when the deliv
   );
   let publications = 0;
   const off = app.subscribe(() => publications++);
-  await expect(app.synchronizeDetail("owner")).rejects.toThrow(
+  await expect(app.agentHistory("owner")).rejects.toThrow(
     "fixture confirmation failure",
   );
   expect(db.byId("owner")?.deliveries[0].status).toBe("uncertain");

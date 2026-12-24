@@ -167,9 +167,9 @@ test("isolated native notifications through Workspace and real Chord preserve re
     });
     await until(() => detail()?.error === undefined);
     expect(detail()?.workingSince).toBe(since);
-    expect(detail()?.messages.some((m) => m.text.includes("recovered"))).toBe(
-      false,
-    );
+    expect(
+      app.detail(a.id).messages.some((m) => m.text.includes("recovered")),
+    ).toBe(false);
     await inject("error", { threadId, turnId, willRetry: true, error });
     await until(() => detail()?.execution?.retrying === true);
     await inject("item/started", {
@@ -210,13 +210,17 @@ test("isolated native notifications through Workspace and real Chord preserve re
       expect(detail()?.state).toBe("working");
       expect(detail()?.turnId).toBe(turnId);
       await until(
-        () => !!detail()?.messages.some((m) => m.id === `recovered-${phase}`),
+        () =>
+          !!app
+            .detail(a.id)
+            .messages.some((m) => m.id === `recovered-${phase}`),
       );
       expect(
-        detail()?.messages.some((m) => m.id === `recovered-${phase}`),
+        app.detail(a.id).messages.some((m) => m.id === `recovered-${phase}`),
       ).toBe(true);
       expect(
-        detail()?.messages.find((m) => m.id === `recovered-${phase}`)?.kind,
+        app.detail(a.id).messages.find((m) => m.id === `recovered-${phase}`)
+          ?.kind,
       ).toBe(phase === "final_answer" ? "result" : "progress");
     }
     const completedItem = (itemId: string, text = itemId) => ({
@@ -248,13 +252,18 @@ test("isolated native notifications through Workspace and real Chord preserve re
       item: completedItem("notification-barrier"),
     });
     await until(
-      () => !!detail()?.messages.some((m) => m.id === "notification-barrier"),
+      () =>
+        !!app
+          .detail(a.id)
+          .messages.some((m) => m.id === "notification-barrier"),
     );
     expect(
-      detail()?.messages.filter((m) => m.id === "recovered-commentary"),
+      app.detail(a.id).messages.filter((m) => m.id === "recovered-commentary"),
     ).toHaveLength(1);
-    expect(detail()?.messages.some((m) => m.id === "foreign")).toBe(false);
-    const visibleIds = detail()?.messages.map((m) => m.id);
+    expect(app.detail(a.id).messages.some((m) => m.id === "foreign")).toBe(
+      false,
+    );
+    const visibleIds = app.detail(a.id).messages.map((m) => m.id);
     historyItems = app.detail(a.id).messages.map((m) => ({
       turnId: m.turnId,
       completedAtMs: Date.now(),
@@ -280,19 +289,20 @@ test("isolated native notifications through Workspace and real Chord preserve re
       control,
       JSON.stringify({ hold: true, notifications, historyItems }),
     );
-    await app.synchronizeDetail(a.id);
-    await until(
-      () => detail()?.readingRevision === app.detail(a.id).readingRevision,
+    expect((await app.agentHistory(a.id)).messages.map((m) => m.id)).toEqual(
+      visibleIds,
     );
-    expect(detail()?.messages.map((m) => m.id)).toEqual(visibleIds);
+    expect(app.detail(a.id).messages.map((m) => m.id)).toEqual(visibleIds);
     expect(
-      detail()?.messages.find((m) => m.id === "recovered-final_answer")?.kind,
+      app.detail(a.id).messages.find((m) => m.id === "recovered-final_answer")
+        ?.kind,
     ).toBe("result");
     expect(
-      detail()?.messages.find((m) => m.id === "recovered-commentary")?.kind,
+      app.detail(a.id).messages.find((m) => m.id === "recovered-commentary")
+        ?.kind,
     ).toBe("progress");
     expect(
-      detail()?.messages.filter((m) => m.id.startsWith("recovered-")),
+      app.detail(a.id).messages.filter((m) => m.id.startsWith("recovered-")),
     ).toHaveLength(2);
     expect(detail()?.state).toBe("working");
     await inject("error", { threadId, turnId, willRetry: false, error });
@@ -337,11 +347,11 @@ test("isolated native notifications through Workspace and real Chord preserve re
       turn: { id: "new-turn", status: "inProgress", items: [], error: null },
     });
     await until(() => detail()?.turnId === "new-turn");
-    expect(detail()?.messages.some((m) => m.id === "late-completion")).toBe(
-      false,
-    );
     expect(
-      detail()?.messages.filter((m) => m.id.startsWith("recovered-")),
+      app.detail(a.id).messages.some((m) => m.id === "late-completion"),
+    ).toBe(false);
+    expect(
+      app.detail(a.id).messages.filter((m) => m.id.startsWith("recovered-")),
     ).toHaveLength(2);
     await inject("turn/started", {
       threadId,
@@ -404,7 +414,9 @@ test("isolated native notifications through Workspace and real Chord preserve re
       completedAtMs: Date.now(),
       item: completedItem("before-stop", "Completed before Stop"),
     });
-    await until(() => !!detail()?.messages.some((m) => m.id === "before-stop"));
+    await until(
+      () => !!app.detail(a.id).messages.some((m) => m.id === "before-stop"),
+    );
     await client.call("stop", { id, turnId: "stop-turn" });
     await inject("turn/completed", {
       threadId,
@@ -412,7 +424,7 @@ test("isolated native notifications through Workspace and real Chord preserve re
     });
     await until(() => detail()?.state === "idle");
     expect(
-      detail()?.messages.filter((m) => m.id === "before-stop"),
+      app.detail(a.id).messages.filter((m) => m.id === "before-stop"),
     ).toHaveLength(1);
   } finally {
     client?.close();

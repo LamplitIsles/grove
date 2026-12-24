@@ -71,16 +71,7 @@ test("fake native history preserves message classification across synchronizatio
     expect(
       kinds((await runtime.historyMessages(agent.threadId!)).messages),
     ).toEqual(expected);
-    expect(
-      kinds(
-        (
-          await runtime.messageWindow(agent.threadId!, {
-            operation: "operation",
-          })
-        ).messages,
-      ),
-    ).toEqual(expected);
-    expect(kinds((await app.synchronizeDetail(agent.id)).messages)).toEqual(
+    expect(kinds((await app.agentHistory(agent.id)).messages)).toEqual(
       expected,
     );
     expect(

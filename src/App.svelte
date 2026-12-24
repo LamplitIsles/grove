@@ -12,9 +12,8 @@
   import { navigation, initializeNavigation, resumeFilePreview, openConversation, setSurface, back, validateNavigation, removeSidebarDrawer } from "./navigation.svelte";
   import { pendingEntries } from "./queue-journal";
   import { enqueueFollowUpResultSchema, lookupFollowUpResultSchema } from "./queue-contract";
-  import { watchQueue, type QueueView } from "./queue-replica";
+  import { watchQueue, type QueueView, type TimelineView, type TimelineReader } from "./queue-replica";
   import { readingCache, reading, storagePrefix } from "./api";
-  import { retainReading } from "./reading-cache";
   import { retainTranscriptPositions } from "./transcript-state";
   import { LocalConnection, preferences, readPreference, writePreference } from "./connection";
   import { choiceLayer } from "./choice-layer.svelte";
@@ -45,7 +44,6 @@
   import MemberPresets from "./MemberPresets.svelte";
   import ConfigFiles from "./ConfigFiles.svelte";
   import InstanceBlockers from "./InstanceBlockers.svelte";
-  import { historyCache } from "./history-cache";
   import AgentDetail from "./AgentDetail.svelte";
   import SessionHoverPreview from "./SessionHoverPreview.svelte";
   import SessionHistory from "./SessionHistory.svelte";
@@ -158,14 +156,28 @@
   $effect(() => { writePreference("activity-window", activityWindow); });
   let remembered = $state<Record<string, string>>(savedSelection.sessions);
   let selectedId = $state<string | null>(savedSelection.sessions[savedSelection.host] ?? null);
-  let hoverId = $state<string | null>(null), hoverDetail = $state<Detail | null>(null), hoverLoading = $state(false), hoverCached = $state(false), hoverError = $state("");
-  let hoverSequence = 0, hoverPoll: ReturnType<typeof setInterval> | undefined, hoverDelay: ReturnType<typeof setTimeout> | undefined, hoverBusy = false;
+  let hoverId = $state<string | null>(null);
+  let reader = $state.raw<TimelineReader>();
+  function timelineFor(id:()=>string|null) {
+    let value = $state.raw<TimelineView|null>(null);
+    $effect.pre(()=>{
+      const session=id(), subscribe=reader;
+      if (!session || untrack(()=>value?.sessionId)!==session) value=null;
+      if (session && subscribe) return untrack(()=>subscribe(session,view=>value=view));
+    });
+    return () => value?.sessionId===id() ? value : null;
+  }
+  const selectedTimeline=timelineFor(()=>selectedId);
+  const previewTimeline=timelineFor(()=>hoverId);
   let navigationReady = $state(false); let connectionReady = $state(false);
   let detail = $state<Detail | null>(null); let skills = $state<Skill[]>([]);
   let replica = $state.raw<ReturnType<typeof watchQueue>>();
   let queueView = $state.raw<QueueView | null>(null);
   onMount(() => {
-    const observer = watchQueue(user.id, view => queueView = view, onlogout);
+    const observer = watchQueue(user.id, view => queueView = view, onlogout, subscribe => {
+      reader=subscribe;
+      if (!subscribe && queueView) queueView={...queueView,ready:false};
+    });
     replica = observer;
     return observer.stop;
   });
@@ -215,12 +227,23 @@
   const createHost = $derived(snapshot.entryId ?? ""); let catalogSequence = 0;
   const target = $derived(snapshot.agents.find(a => a.id === selectedId));
   // Snapshot identity is display-only; detail remains the write authority.
-  const shownDetail = $derived(detail ? withOutgoing(detail) : target ? { ...target, messages: [], deliveries: [] } : null);
+  const timeline = $derived.by(()=>{
+    const view=selectedTimeline();
+    return view && view.threadId===((detail??target)?.threadId??null) ? view : null;
+  });
+  const shownDetail = $derived.by(()=>{
+    const base = detail ?? target;
+    if (!base) return null;
+    const messages = timeline?.messages ?? [];
+    return detail ? withOutgoing({...detail,messages}) : {...base, messages, deliveries:[]};
+  });
   const hosts = $derived(snapshot.hosts ?? []);
   const selectedHost = $derived(hosts.find(h => h.id === shownDetail?.hostId));
   const hostConnected = $derived(!!selectedHost?.connected);
   const hoverAgent = $derived(snapshot.agents.find(a => a.id === hoverId));
   const hoverConnected = $derived(!!hoverAgent && connected && !!hosts.find(h => h.id === hoverAgent.hostId)?.connected);
+  const hoverView = $derived(previewTimeline());
+  const hoverDetail = $derived(hoverAgent && hoverView && hoverView.threadId===(hoverAgent.threadId??null) ? {...hoverAgent,messages:hoverView.messages,deliveries:[]} : null);
   const visibleAgents = $derived(snapshot.agents.map(a => optimistic(a.id) && a.state !== "working" && a.state !== "stopping" ? {...a,state:"working" as const,currentExecution:undefined} : a));
   $effect(() => { if (navigationReady) preferences.selection = { host: instanceId, sessions: $state.snapshot(remembered) }; });
   let environments = $state<ProjectEnvironment[]>([]);
@@ -262,47 +285,11 @@
     const seq = ++sequence;
     try {
       const result = await api<Detail>(`/agents/${id}`);
-      if (selectedId === id && seq === sequence) { observeOutgoing(result); detail = retainReading(detail, result); readingCache.saveDetail(detail); }
+      if (selectedId === id && seq === sequence) { observeOutgoing(result); detail = result; }
     } catch (e) { if (selectedId === id && seq === sequence && connected) error = e instanceof Error ? e.message : m.load_failure(); }
   }
   function preview(id: string | null) {
-    if (!id || id === selectedId || !desktop || navigation.surfaces.length) {
-      ++hoverSequence; clearInterval(hoverPoll); clearTimeout(hoverDelay); hoverPoll = undefined; hoverDelay = undefined; hoverBusy = false;
-      hoverId = null; hoverDetail = null; hoverLoading = false; hoverCached = false; hoverError = "";
-      return;
-    }
-    if (hoverId === id) return;
-    const agent = snapshot.agents.find(a => a.id === id);
-    if (!agent) return;
-    const sequence = ++hoverSequence;
-    const saved = readingCache.readDetail(id);
-    hoverId = id; hoverDetail = saved; hoverCached = !!saved; hoverError = "";
-    clearInterval(hoverPoll); clearTimeout(hoverDelay); hoverBusy = false;
-    const refresh = () => {
-      if (sequence !== hoverSequence || hoverId !== id || hoverBusy) return;
-      if (!connected || !hosts.find(host => host.id === agent.hostId)?.connected) {
-        hoverLoading = false; hoverError = m.host_offline(); return;
-      }
-      hoverBusy = true; if (!hoverDetail) hoverLoading = true;
-      void api<Detail>(`/agents/${id}`).then(result => {
-        if (sequence !== hoverSequence || hoverId !== id) return;
-        // A cold detail can lack messages that are still available in the local reading copy.
-        if (!result.messages.length && saved?.messages.length) {
-          hoverDetail = { ...result, messages: saved.messages, deliveries: saved.deliveries };
-          hoverCached = true;
-        } else { hoverDetail = result; hoverCached = false; }
-        hoverError = "";
-      }).catch(() => {
-        if (sequence === hoverSequence && hoverId === id) hoverError = m.hover_preview_unavailable();
-      }).finally(() => {
-        if (sequence === hoverSequence && hoverId === id) { hoverBusy = false; hoverLoading = false; }
-      });
-    };
-    // Show the row identity immediately; avoid a request for a passing pointer.
-    if (!connected || !hosts.find(host => host.id === agent.hostId)?.connected) refresh();
-    else { hoverLoading = !hoverDetail; hoverDelay = setTimeout(refresh, 80); }
-    // Read the current detail while hovering without changing Chord's selection.
-    hoverPoll = setInterval(() => { if (document.visibilityState === "visible") refresh(); }, 1500);
+    hoverId = desktop && !navigation.surfaces.length && id !== selectedId ? id : null;
   }
   $effect(() => {
     if (hoverId && (!desktop || navigation.surfaces.length || hoverId === selectedId || !hoverAgent)) untrack(() => preview(null));
@@ -314,7 +301,7 @@
     if (host !== (snapshot.entryId ?? instanceId)) { detail = null; return; }
     observeQuestions(snapshot.agents,id,user.id,true);
     remembered = { ...remembered, [host]: id };
-    if (detail?.id !== id) detail = readingCache.readDetail(id); skills = [];
+    if (detail?.id !== id) detail = null; skills = [];
     if (hosts.find(h=>h.id===id.split(":")[0])?.connected) {
       void client?.call('select', {ids:[id]}).catch(e => { if(selectedId === id && !(e instanceof RequestTimeout && e.member === "select")) error = e instanceof Error ? e.message : m.load_failure(); });
       if (snapshot.agents.find(a => a.id === id)?.role === "orc" && hosts.find(h => h.id === snapshot.agents.find(a => a.id === id)?.hostId)?.connected) {
@@ -334,11 +321,9 @@
     if (authoritative) for (const host of value.hosts ?? []) {
       if (!host.connected) continue;
       const active = new Set(value.agents.filter(a => a.hostId === host.id).map(a => a.id));
-      readingCache.prunePeer(host.id, active);
       retainTranscriptPositions(host.id, active);
     }
     readingCache.saveSnapshot(value);
-    historyCache.retain(new Set(value.agents.map(a => a.id)));
     const valid = new Set(value.agents.map(a => a.id));
     for (const id of [...navigation.details, ...Object.values(remembered)]) {
       if (id.startsWith(value.entryId + ":") && (!connectionReady || value.hosts?.some(h => !h.connected))) valid.add(id);
@@ -798,7 +783,6 @@
   onMount(() => {
     try { restartPending = sessionStorage.getItem(restartKey); } catch { /* Storage is optional. */ }
     const cached = readingCache.readSnapshot(); if (cached) snapshot={...cached,agents:cached.agents.filter(a=>a.hostId===cached.entryId),hosts:cached.hosts?.filter(h=>h.id===cached.entryId).map(h=>({...h,connected:false}))};
-    if (selectedId && selectedId.startsWith((snapshot.entryId ?? "") + ":")) detail = readingCache.readDetail(selectedId);
     const cleanupNavigation = initializeNavigation(selectedId);
     navigationReady = true;
     const initialId = navigation.details.at(-1);
@@ -815,7 +799,7 @@
       notifications(before,value.snapshot);
       adopt(value.snapshot,true);const entry=value.snapshot.hosts?.find(h=>h.id===value.snapshot.entryId);loading=!!entry&&!entry.connected&&!entry.error;
       const incoming=selectedId&&value.details[selectedId];
-      if(incoming && value.snapshot.agents.some(a=>a.id===incoming.id)){observeOutgoing(incoming);detail=retainReading(detail?.messages.length ? detail : readingCache.readDetail(incoming.id),incoming);readingCache.saveDetail(detail);}
+      if(incoming && value.snapshot.agents.some(a=>a.id===incoming.id)){observeOutgoing(incoming);detail=incoming;}
       void reconcilePending();
       for (const intent of closeRecovery.entries) {
         const peer = intent.agentId.split(":")[0];
@@ -847,7 +831,7 @@
     window.addEventListener("keydown", reserveTab, true);
     const installer = (e: Event) => { e.preventDefault(); install = e as Event & { prompt: () => Promise<void> }; };
     window.addEventListener("pointerdown", permission, { once: true }); window.addEventListener("keydown", permission, { once: true }); window.addEventListener("keydown", keydown); window.addEventListener("beforeinstallprompt", installer);
-    return () => { ++hoverSequence; clearInterval(hoverPoll); clearTimeout(hoverDelay); window.removeEventListener("storage", closeStorageChanged); window.removeEventListener("compositionstart", compositionStart); window.removeEventListener("compositionend", compositionEnd); media.removeEventListener("change", resize); cleanupNavigation(); window.removeEventListener("keydown", reserveTab, true); disposed = true; client?.close(); setClient(undefined); clearInterval(timer);window.removeEventListener("pointerdown", permission); window.removeEventListener("keydown", permission); window.removeEventListener("keydown", keydown); window.removeEventListener("beforeinstallprompt", installer); };
+    return () => { window.removeEventListener("storage", closeStorageChanged); window.removeEventListener("compositionstart", compositionStart); window.removeEventListener("compositionend", compositionEnd); media.removeEventListener("change", resize); cleanupNavigation(); window.removeEventListener("keydown", reserveTab, true); disposed = true; client?.close(); setClient(undefined); clearInterval(timer);window.removeEventListener("pointerdown", permission); window.removeEventListener("keydown", permission); window.removeEventListener("keydown", keydown); window.removeEventListener("beforeinstallprompt", installer); };
   });
 </script>
 
@@ -866,8 +850,8 @@
   <div class="detail-slot">
   {#if !shownDetail}<div class="detail-empty"><div class="empty-tools"><Sidebar.Trigger />{@render globalActions()}</div><div class="empty-message" role="status"><p>{selectedId ? m.loading() : m.select_conversation()}</p>{#if selectedId}<Button variant="ghost" size="sm" onclick={closeDetail}>{m.back_sessions()}</Button>{/if}</div></div>{/if}
   {#if error && !modal && !shownDetail}<div class="app-error" role="alert"><span>{error}</span><Button variant="ghost" size="icon-sm" aria-label={m.close()} onclick={() => error = ""}><X /></Button></div>{/if}
-  {#if shownDetail && selectedId}{#key selectedId}<AgentDetail {globalActions} {showAuthors} {users} detail={shownDetail!} ready={!!detail} queueReady={!!queueView?.ready && connected && hostConnected} {queueView} queueUser={user.id} onenqueue={enqueueFollowUp} oncheckqueue={lookupFollowUp} onqueueaction={queueAction} tree={shownDetail!.role === "orc" ? target : owner} {owner} {skills} {now} connected={hostConnected} mediaConnected={connected && hostConnected} onstop={stop} onupdate={result => { if (selectedId === result.id) detail = result; snapshot = { ...snapshot, agents: snapshot.agents.map(a => a.id === result.id ? { ...a, model: result.model, effort: result.effort, serviceTier: result.serviceTier } : a) }; }} onrename={rename} onrefresh={load} onretryuser={retryUser} {retryErrors} dispatching={dispatches.filter(d=>d.key.startsWith(selectedId + "/") && dispatchActive(d)).map(d=>d.key.slice(selectedId!.length+1))} optimisticWorking={optimistic(selectedId)} actionError={error} closeError={closeError?.id === shownDetail.id ? closeError.reason : undefined} lastSeen={selectedHost?.lastSeen} workers={snapshot.agents.filter(w => w.ownerId === detail?.id)} onclose={closeDetail} onopen={id => open(id, true)} onsend={send} onanswer={answerBatch} onretry={retryDelivery} />{/key}{/if}
-  {#if hoverAgent}{#key hoverAgent.id}<SessionHoverPreview agent={hoverAgent} detail={hoverDetail} loading={hoverLoading} error={hoverError} cached={hoverCached} connected={hoverConnected} agents={snapshot.agents} {showAuthors} {users} />{/key}{/if}
+  {#if shownDetail && selectedId}{#key selectedId}<AgentDetail {globalActions} {showAuthors} {users} detail={shownDetail!} projection={timeline} retryTimeline={()=>selectedId && void restoreDetail(selectedId)} ready={!!detail} queueReady={!!queueView?.ready && connected && hostConnected} {queueView} queueUser={user.id} onenqueue={enqueueFollowUp} oncheckqueue={lookupFollowUp} onqueueaction={queueAction} tree={shownDetail!.role === "orc" ? target : owner} {owner} {skills} {now} connected={hostConnected} mediaConnected={connected && hostConnected} onstop={stop} onupdate={result => { if (selectedId === result.id) detail = result; snapshot = { ...snapshot, agents: snapshot.agents.map(a => a.id === result.id ? { ...a, model: result.model, effort: result.effort, serviceTier: result.serviceTier } : a) }; }} onrename={rename} onrefresh={load} onretryuser={retryUser} {retryErrors} dispatching={dispatches.filter(d=>d.key.startsWith(selectedId + "/") && dispatchActive(d)).map(d=>d.key.slice(selectedId!.length+1))} optimisticWorking={optimistic(selectedId)} actionError={error} closeError={closeError?.id === shownDetail.id ? closeError.reason : undefined} lastSeen={selectedHost?.lastSeen} workers={snapshot.agents.filter(w => w.ownerId === detail?.id)} onclose={closeDetail} onopen={id => open(id, true)} onsend={send} onanswer={answerBatch} onretry={retryDelivery} />{/key}{/if}
+  {#if hoverAgent}{#key hoverAgent.id}<SessionHoverPreview agent={hoverAgent} detail={hoverDetail} loading={hoverConnected && !hoverDetail?.messages.length && hoverView?.status!=="ready"} error={hoverView?.status==="error"?m.hover_preview_unavailable():""} cached={!hoverConnected && !!hoverDetail} connected={hoverConnected} agents={snapshot.agents} {showAuthors} {users} />{/key}{/if}
   </div>
 </main>
 

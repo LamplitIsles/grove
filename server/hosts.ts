@@ -63,8 +63,6 @@ function qualified<T extends Agent>(host: Host, a: T): T {
     closeRequest: a.closeRequest,
     followUpPaused: a.followUpPaused,
     followUpCount: a.followUpCount,
-    readingRevision: a.readingRevision,
-    historyCursor: a.historyCursor,
     hostId: host.id,
   };
   if ("deliveries" in a && "messages" in a) {
@@ -244,17 +242,6 @@ export class HostService {
   detailSnapshot(id: string) {
     return qualified(this.local(), this.workspace.detail(this.raw(id)));
   }
-  userMessageOutline(id: string) {
-    return this.workspace.userMessageOutline(this.raw(id));
-  }
-  agentMessageWindow(
-    id: string,
-    selection: { operation?: string; cursor?: string; direction?: string },
-  ) {
-    return this.workspace.agentMessageWindow(this.raw(id), selection, (m) =>
-      this.qualifyMessage(m),
-    );
-  }
   async agentHistory(
     id: string,
     cursor?: string,
@@ -283,7 +270,10 @@ export class HostService {
       .projectMessages(this.raw(id), messages, observed)
       .map((m) => this.qualifyMessage(m));
   }
-  private qualifyMessage(m: import("../src/contracts").Message) {
+  prioritizeTimeline(id: string) {
+    return this.workspace.timeline.select(this.raw(id));
+  }
+  qualifyMessage(m: import("../src/contracts").Message) {
     return {
       ...m,
       delivery: m.delivery ? this.qualifyDelivery(m.delivery) : undefined,
@@ -302,12 +292,6 @@ export class HostService {
         ? qualify(this.identity.id, d.reportingResearcherId)
         : undefined,
     };
-  }
-  async synchronizeDetail(id: string) {
-    return qualified(
-      this.local(),
-      await this.workspace.synchronizeDetail(this.raw(id)),
-    );
   }
   recoveryPage(id: string, cursor?: string) {
     const page = this.workspace.recoveryPage(this.raw(id), cursor);

@@ -637,13 +637,13 @@ test("real Pi and Codex adapter form both mixed trees, with questions, reports, 
       JSON.stringify(cancellation()),
     );
     expect(cancellation()).toEqual(cancelled);
-    await app.synchronizeDetail(piOwner.id);
+    await app.agentHistory(piOwner.id);
     console.log(
       "owned cancellation after reread",
       JSON.stringify(cancellation()),
     );
     expect(cancellation()).toEqual(cancelled);
-    await app.synchronizeDetail(piOwner.id);
+    await app.agentHistory(piOwner.id);
     expect(cancellation()).toEqual(cancelled);
     await app.reconcileSettings(piOwner.id);
     expect(requests).toBe(calls);

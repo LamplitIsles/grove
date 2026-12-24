@@ -343,7 +343,7 @@ test("marked first recommendation is only a draft; Stop remains independent whil
   );
 });
 
-test("answered original question reopens from an earlier native HTTP page without duplicates", async ({
+test("answered original question reopens from the local timeline without duplicates", async ({
   page,
   request,
 }) => {
@@ -359,32 +359,9 @@ test("answered original question reopens from an earlier native HTTP page withou
   await page.reload();
   await expect(composer(page)).toBeVisible();
   const conversation = page.locator(".conversation");
-  await conversation.evaluate((el) => (el.scrollTop = 0));
-  // Await each actual HTTP page before scrolling the virtualized prefix.
-  for (let i = 0; i < 5; i++) {
-    const earlier = page.getByRole("button", {
-      name: "Load earlier messages",
-      exact: true,
-    });
-    if (!(await earlier.count())) break;
-    await expect(earlier).toBeEnabled();
-    const response = page.waitForResponse(
-      (r) =>
-        r.url().includes("/api/read/messages?") &&
-        r.request().method() === "GET",
-    );
-    await earlier.click();
-    expect((await response).status()).toBe(200);
-    await expect(
-      page.getByText("Loading conversation…", { exact: true }),
-    ).toHaveCount(0);
-    await conversation.evaluate(async (el) => {
-      el.scrollTop = 0;
-      await new Promise(requestAnimationFrame);
-      await new Promise(requestAnimationFrame);
-    });
-    if (await page.locator('[data-message-id="paged-original"]').count()) break;
-  }
+  await expect(conversation).toContainText("Native later item 109");
+  await page.context().setOffline(true);
+  await page.keyboard.press("Control+ArrowUp");
   const entry = page.locator('[data-message-id="paged-original"]');
   await expect(entry).toHaveCount(1);
   await entry
@@ -448,4 +425,45 @@ test("a new browser freezes an unresolved answer outside the delivery window fro
   } finally {
     await context.close();
   }
+});
+
+test("missing question record offers a connected retry without resending", async ({
+  page,
+  request,
+}) => {
+  await page.context().route("**/api/queue-sync?*", async (route) => {
+    const response = await route.fetch({
+      headers: { ...route.request().headers(), origin },
+    });
+    if (!response.ok()) return route.fulfill({ response });
+    const json = await response.json();
+    for (const event of json.events)
+      if (event.change.timeline) delete event.change.timeline.questions;
+    await route.fulfill({ response, json });
+  });
+  let selects = 0;
+  page.on("websocket", (socket) =>
+    socket.on("framesent", ({ payload }) => {
+      const frame = JSON.parse(String(payload));
+      if (frame.t === "call" && frame.args?.member === "select") selects++;
+    }),
+  );
+  await start(page, request);
+  await question(request, "missing-record");
+  await panel(page).locator("textarea").fill("one answer");
+  await panel(page).locator("textarea").press("Enter");
+  await expect(panel(page)).not.toBeVisible();
+  await page
+    .locator('[data-message-id="missing-record"]')
+    .getByRole("button", { name: "View questions and answers" })
+    .click({ timeout: 6000 });
+  await expect(panel(page)).toContainText("Question record unavailable.");
+  const before = selects;
+  await page.context().unrouteAll({ behavior: "ignoreErrors" });
+  const prior = await inputs(request);
+  await panel(page)
+    .getByRole("button", { name: "Retry" })
+    .click({ timeout: 3000 });
+  await expect.poll(() => selects).toBeGreaterThan(before);
+  expect(await inputs(request)).toEqual(prior);
 });

@@ -18,6 +18,76 @@ export const MESSAGE_IMAGE_BYTES = 20 * 1024 * 1024;
 export const PREVIEW_BYTES = 160_000;
 const hash = (value: string | Buffer) =>
   createHash("sha256").update(value).digest("hex");
+async function decodeImage(bytes: Buffer) {
+  let convertedHeif = false;
+  const decode = () =>
+    sharp(bytes, {
+      limitInputPixels: 40_000_000,
+      failOn: "warning",
+    }).timeout({ seconds: 10 });
+  let meta;
+  try {
+    meta = await decode().metadata();
+  } catch {
+    throw new Error("Image is damaged or exceeds 40 megapixels");
+  }
+  if (meta.format === "heif") {
+    try {
+      bytes = await decodeHeif(bytes, IMAGE_BYTES);
+      convertedHeif = true;
+      meta = await decode().metadata();
+    } catch {
+      throw new Error(
+        "HEIF image is damaged, unsupported or exceeds image limits",
+      );
+    }
+  }
+  if (
+    !["png", "jpeg", "webp", "gif"].includes(meta.format ?? "") ||
+    (meta.pages ?? 1) !== 1
+  )
+    throw new Error("Choose HEIF, PNG, JPEG, WebP or non-animated GIF");
+  if (!meta.width || !meta.height || meta.width > 16383 || meta.height > 16383)
+    throw new Error("Image dimensions exceed 16383 pixels");
+  return { bytes, decode, meta, convertedHeif };
+}
+async function makePreview(decode: () => ReturnType<typeof sharp>) {
+  let preview = await decode()
+    .autoOrient()
+    .resize({
+      width: 480,
+      height: 480,
+      fit: "inside",
+      withoutEnlargement: true,
+    })
+    .webp({ quality: 80 })
+    .toBuffer();
+  if (preview.length > PREVIEW_BYTES)
+    preview = await decode()
+      .autoOrient()
+      .resize({
+        width: 320,
+        height: 320,
+        fit: "inside",
+        withoutEnlargement: true,
+      })
+      .webp({ quality: 50 })
+      .toBuffer();
+  if (preview.length > PREVIEW_BYTES)
+    throw new Error("Could not prepare a bounded image preview");
+  return preview;
+}
+// Read-only native media never enters the upload manifest or delivery ledger.
+export async function prepareNativeMedia(file: File, preview: boolean) {
+  if (!file.size || file.size > IMAGE_BYTES) return null;
+  const { decode, bytes, meta } = await decodeImage(
+    Buffer.from(await file.arrayBuffer()),
+  );
+  if (preview)
+    return { bytes: await makePreview(decode), mediaType: "image/webp" };
+  await decode().stats();
+  return { bytes, mediaType: `image/${meta.format}` };
+}
 export type ImageUpload = {
   agent: string;
   operation: string;
@@ -133,42 +203,9 @@ export class ImageStore {
         throw new Error("Temporary image storage full. Try again later.");
       const prepared = [];
       for (let i = 0; i < buffers.length; i++) {
-        let bytes: Buffer = buffers[i];
-        let convertedHeif = false;
-        const decode = () =>
-          sharp(bytes, {
-            limitInputPixels: 40_000_000,
-            failOn: "warning",
-          }).timeout({ seconds: 10 });
-        let meta;
-        try {
-          meta = await decode().metadata();
-        } catch {
-          throw new Error("Image is damaged or exceeds 40 megapixels");
-        }
-        if (meta.format === "heif") {
-          try {
-            bytes = await decodeHeif(bytes, IMAGE_BYTES);
-            convertedHeif = true;
-            meta = await decode().metadata();
-          } catch {
-            throw new Error(
-              "HEIF image is damaged, unsupported or exceeds image limits",
-            );
-          }
-        }
-        if (
-          !["png", "jpeg", "webp", "gif"].includes(meta.format ?? "") ||
-          (meta.pages ?? 1) !== 1
-        )
-          throw new Error("Choose HEIF, PNG, JPEG, WebP or non-animated GIF");
-        if (
-          !meta.width ||
-          !meta.height ||
-          meta.width > 16383 ||
-          meta.height > 16383
-        )
-          throw new Error("Image dimensions exceed 16383 pixels");
+        const { bytes, decode, meta, convertedHeif } = await decodeImage(
+          buffers[i],
+        );
         // Full decoding verifies truncated data too. Adopt a lossless WebP only if
         // smaller AND decoded RGBA is identical (including alpha/screenshot detail).
         const raw = await decode().ensureAlpha().raw().toBuffer();
@@ -186,29 +223,7 @@ export class ImageStore {
             }
           }
         }
-        let preview = await decode()
-          .autoOrient()
-          .resize({
-            width: 480,
-            height: 480,
-            fit: "inside",
-            withoutEnlargement: true,
-          })
-          .webp({ quality: 80 })
-          .toBuffer();
-        if (preview.length > PREVIEW_BYTES)
-          preview = await decode()
-            .autoOrient()
-            .resize({
-              width: 320,
-              height: 320,
-              fit: "inside",
-              withoutEnlargement: true,
-            })
-            .webp({ quality: 50 })
-            .toBuffer();
-        if (preview.length > PREVIEW_BYTES)
-          throw new Error("Could not prepare a bounded image preview");
+        const preview = await makePreview(decode);
         const id = hash(`${agent}\n${operation}\n${i}\n${fingerprints[i]}`);
         const image = imageSchema.parse({
           id,

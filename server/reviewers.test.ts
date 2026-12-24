@@ -332,7 +332,7 @@ test("Reviewer lifecycle crosses real Peer/Chord with target-bound reports, isol
     expect(runtime.agents.get(b.id)!.reviewerSnapshot?.prompt).toBe(
       "Original prompt",
     );
-    await app.synchronizeDetail(orc.id);
+    await app.agentHistory(orc.id);
     expect(
       app
         .detail(orc.id)

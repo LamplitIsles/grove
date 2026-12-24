@@ -34,25 +34,19 @@ test("a new unsent native session opens without unsupported history errors and r
       (r: { method: string }) => r.method === "thread/items/list",
     ),
   ).toEqual([]);
-  const id = await page.evaluate(
-    () => history.state.grove.details.at(-1) as string,
-  );
   const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
   await input.fill("First owned input");
   await input.press("Enter");
   await expect(page.locator(".conversation")).toContainText(
     "First owned input",
   );
-  const read = await page.request.get(
-    origin + "/api/read/messages?" + new URLSearchParams({ agent: id }),
-    { headers: { Origin: origin, "X-Grove-Peer": id.split(":")[0] } },
-  );
-  expect(read.ok()).toBe(true);
-  expect(
-    (await read.json()).messages.some(
-      (m: { text: string }) => m.text === "First owned input",
-    ),
-  ).toBe(true);
+  await expect
+    .poll(async () =>
+      (
+        await (await page.request.get(origin + "/fixture/requests")).json()
+      ).some((r: { method: string }) => r.method === "thread/items/list"),
+    )
+    .toBe(true);
   const observed = await (
     await page.request.get(origin + "/fixture/requests")
   ).json();
@@ -74,7 +68,7 @@ test("a new unsent native session opens without unsupported history errors and r
   });
   await page.reload();
   await expect(page.locator(".history-controls [role=alert]")).toHaveText(
-    "JSON-RPC error -32601: thread/items/list is not supported yet",
+    "Could not load conversation history.",
   );
   if (await closeQuestions.isVisible()) await closeQuestions.click();
   await expect(input).toHaveValue("Keep draft through read Retry");

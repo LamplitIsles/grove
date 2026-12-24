@@ -74,6 +74,9 @@ let sendReplyArmed = false;
 let sendReplyWaiting = false;
 let sendReplyError = false;
 let holdNativeInput = false;
+let failOlder = false,
+  failedReads = 0,
+  orcReads = 0;
 let heldNativeInputs: Array<(publish: boolean) => void> = [];
 let reservationGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 let reservationWaiting = false;
@@ -161,6 +164,17 @@ function unit(
     }
   }
   const runtime = new FakeRuntime();
+  const readNative = runtime.historyMessages.bind(runtime);
+  runtime.historyMessages = async (thread, cursor) => {
+    if (thread === "thread-orc") {
+      orcReads++;
+      if (failOlder && cursor) {
+        failedReads++;
+        throw new Error("Fixture older page unavailable");
+      }
+    }
+    return readNative(thread, cursor);
+  };
   const openRuntime = runtime.open.bind(runtime);
   runtime.open = (agent, notify) =>
     openRuntime(agent, (event) => {
@@ -547,6 +561,9 @@ async function reset(mode = "working") {
   stopGate = Promise.withResolvers<void>();
   sendMode = "accepted";
   holdNativeInput = false;
+  failOlder = false;
+  failedReads = 0;
+  orcReads = 0;
   heldNativeInputs = [];
   reservationGate?.resolve();
   reservationGate = undefined;
@@ -895,6 +912,8 @@ const server = Bun.serve({
     }
     if (url.pathname === "/fixture/info")
       return Response.json({
+        orcReads,
+        failedReads,
         heldNativeInputs: heldNativeInputs.length,
         reservationWaiting,
         sendReplyWaiting,
@@ -945,6 +964,7 @@ const server = Bun.serve({
     }
     if (url.pathname === "/fixture/change" && request.method === "POST") {
       const body = (await request.json()) as {
+        failOlder?: boolean;
         nativeInput?: "hold" | "defer" | "release" | "history-only";
         reservation?: "hold" | "release";
         projectsDelay?: number;
@@ -996,6 +1016,7 @@ const server = Bun.serve({
         closedAgent?: string;
         append?: { agentId: string; text: string };
       };
+      if (body.failOlder !== undefined) failOlder = body.failOlder;
       if (body.nativeInput === "hold") holdNativeInput = true;
       if (body.nativeInput === "defer") holdNativeInput = false;
       if (body.reservation === "hold")

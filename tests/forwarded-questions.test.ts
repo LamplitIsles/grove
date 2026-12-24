@@ -106,8 +106,8 @@ test("confirmed forwarded member questions are hidden across live and native his
     let live = app.detail(orc.id);
     check(live.messages, live.deliveries);
     const browser = browserDetail(live);
+    expect(browser).not.toHaveProperty("messages");
     for (const id of questionIds) {
-      expect(browser.messages.some((m) => m.clientId === id)).toBe(false);
       expect(browser.deliveries.some((d) => d.id === id)).toBe(false);
       expect(
         runtime.inputs.filter((i) => i.agentId === orc.id && i.clientId === id),

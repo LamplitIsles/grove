@@ -2,23 +2,31 @@
   import { onMount, tick, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
-  import { reading } from "./api";
   import { navigation, setSurface, back, removeOutlineDrawer } from "./navigation.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Sheet from "$lib/components/ui/sheet/index.js";
-  import type { Human, UserMessageAnchor } from "./contracts";
+  import type { Human, Message, Delivery } from "./contracts";
   import * as m from "./paraglide/messages";
-  let { agent, revision, connected, showAuthors, users, open = $bindable(false), current, onselect, oncancel, onclose }: {
-    agent:string; revision:string; connected:boolean; showAuthors:boolean; users?:Human[]; open?:boolean; current?:string;
+  let { messages, deliveries, loading, connected, showAuthors, users, open = $bindable(false), current, onselect, oncancel, onclose }: {
+    messages:Message[]; deliveries:Delivery[]; loading:boolean; connected:boolean; showAuthors:boolean; users?:Human[]; open?:boolean; current?:string;
     onselect:(operation:string)=>Promise<boolean|undefined>; oncancel:()=>void; onclose:()=>void;
   } = $props();
-  const identity=untrack(()=>agent);
-  let items=$state<UserMessageAnchor[]>([]), error=$state(""), loading=$state(false), locating=$state<string>(), locationError=$state("");
+  const items = $derived.by(()=>{
+    if (!open) return [];
+    const seen = new Set<string>();
+    const byId = new Map(deliveries.map(d=>[d.id,d]));
+    return messages.flatMap(message=>{
+      const d=message.delivery ?? byId.get(message.clientId ?? message.id);
+      if(message.role!=="user" || d?.source!=="user" || (d.mode==="follow_up" && d.status!=="sent") || seen.has(d.id)) return [];
+      seen.add(d.id);
+      return [{operation:d.id,summary:message.text.slice(0,240),images:message.images?.length,files:message.files?.length,authorUserId:message.author?.id}];
+    });
+  });
+  let locating=$state<string>(), locationError=$state("");
   let narrow=$state(matchMedia("(max-width: 1100px)").matches);
   let list:HTMLElement|undefined;
   let sheet=$state<HTMLDivElement|null>(null);
-  let controller:AbortController|undefined, active=true;
-  let fetched="";
+  let active=true;
   let selection=0, pendingSelection:{operation:string;version:number}|undefined;
   let retryOperation=$state<string>();
   let wasDrawer=false;
@@ -26,16 +34,6 @@
   function itemKey(event:KeyboardEvent) {
     if(["Enter"," ","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"].includes(event.key)) event.stopPropagation();
   }
-  async function refresh() {
-    if(!connected || loading) return;
-    controller?.abort(); controller=new AbortController(); loading=true; error="";
-    const requested=revision;
-    try { const result=await reading<UserMessageAnchor[]>(`/outline?${new URLSearchParams({agent:identity})}`,identity,controller.signal); if(active) {items=result;fetched=requested;} }
-    catch(e) {if(active && (e as Error).name!=="AbortError") error=(e as Error).message;}
-    finally {if(active) loading=false;}
-  }
-  $effect(()=>{if(!connected) fetched="";});
-  $effect(()=>{if(open && connected && fetched!==revision && !loading && !error) untrack(()=>void refresh());});
   $effect(()=>{
     const shown=open, mobile=narrow, drawer=navigation.surfaces.includes("outline");
     untrack(()=>{
@@ -86,13 +84,12 @@
       e.preventDefault();e.stopImmediatePropagation();open=false;onclose();
     };
     media.addEventListener("change",resize);window.addEventListener("keydown",escape,true);
-    return ()=>{active=false;selection++;controller?.abort();oncancel();media.removeEventListener("change",resize);window.removeEventListener("keydown",escape,true);removeOutlineDrawer();};
+    return ()=>{active=false;selection++;oncancel();media.removeEventListener("change",resize);window.removeEventListener("keydown",escape,true);removeOutlineDrawer();};
   });
 </script>
 {#snippet contents()}
   <nav class="message-outline" aria-label={m.message_outline()} bind:this={list}>
-    {#if error}<div class="outline-feedback"><p class="inline-error" role="alert">{error}</p><Button variant="ghost" size="sm" disabled={!connected || loading} onkeydown={itemKey} onclick={refresh}>{m.retry()}</Button></div>{/if}
-    {#if !items.length}<p class="outline-feedback" role="status">{loading ? m.loading() : !connected ? m.outline_offline() : !error ? m.outline_empty() : ""}</p>{/if}
+    {#if !items.length}<p class="outline-feedback" role="status">{loading ? m.loading() : !connected ? m.outline_offline() : m.outline_empty()}</p>{/if}
     {#each items as item (item.operation)}
       {@const author = showAuthors && item.authorUserId ? users?.find(user => user.id === item.authorUserId) : undefined}
       <div>

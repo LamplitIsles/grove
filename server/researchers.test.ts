@@ -342,7 +342,7 @@ test("Researcher survives two real Peer/Chord boundaries, async questions/report
     expect(a.runtime.agents.get(fresh.id)!.researcherSnapshot).toEqual({
       prompt: "New research scope",
     });
-    await a.app.synchronizeDetail(owner.id);
+    await a.app.agentHistory(owner.id);
     expect(
       a.app
         .detail(owner.id)

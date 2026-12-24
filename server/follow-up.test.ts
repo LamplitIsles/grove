@@ -149,17 +149,21 @@ test("completed follow-up stays out of the queue after an unrelated report becom
     .filter((event) => event.sessionId === a.id);
   const projected = new Map<string, string>();
   for (const event of queueEvents) {
+    if ("timeline" in event.change) continue;
     for (const id of event.change.remove) projected.delete(id);
     for (const { item } of event.change.upsert)
       projected.set(item.id, item.status);
   }
   expect([...projected.keys()]).not.toContain("old");
   expect([...projected.keys()]).not.toContain("report");
-  expect(queueEvents.at(-1)?.change.canContinue).toBe(true);
+  expect(
+    queueEvents.filter((e) => "canContinue" in e.change).at(-1)?.change,
+  ).toMatchObject({ canContinue: true });
   expect(
     f.runtime.inputs.filter((input) => input.clientId === "old"),
   ).toHaveLength(1);
-  expect((await f.app.synchronizeDetail(a.id)).followUps).toEqual([]);
+  await f.app.agentHistory(a.id);
+  expect(f.app.detail(a.id).followUps).toEqual([]);
   f.restart();
   expect(f.app.detail(a.id).followUps).toEqual([]);
   expect(f.app.detail(a.id).canContinueFollowUps).toBe(true);
@@ -630,7 +634,7 @@ test("subscribed conversations retain inspected follow-up text and images when t
         images: [{ id: images[0].id }],
       });
     }
-    await service.synchronizeDetail(qualified);
+    await service.agentHistory(qualified);
     for (const views of observed) {
       const detail = await views.at(-1)!;
       const messages = detail.messages.filter(
@@ -876,6 +880,7 @@ test("admission without a settled turn stays visible and protects the remaining 
   for (const { change } of f.app.store
     .queueEventsAfter(0, 1000)
     .filter((event) => event.sessionId === a.id)) {
+    if ("timeline" in change) continue;
     for (const id of change.remove) rows.delete(id);
     for (const row of change.upsert) rows.set(row.item.id, row);
   }
@@ -1118,9 +1123,6 @@ test("cancellation is serialized and leaves an idempotent tombstone; sessions ar
   runtime.emit(a.id, { type: "completed", turnId, status: "completed" });
   await Bun.sleep(20);
   expect(runtime.inputs).toHaveLength(1);
-  expect(app.userMessageOutline(a.id).map((x) => x.operation)).toEqual([
-    "initial",
-  ]);
 });
 
 test("Stop retains queue paused and Close cannot discard it", async () => {
@@ -1462,7 +1464,7 @@ test("Chord follow-up methods expose qualified state and original operation look
   expect(
     f.app.store
       .queueEventsAfter(0, 100)
-      .flatMap((event) => event.change.upsert)
+      .flatMap((event) => ("upsert" in event.change ? event.change.upsert : []))
       .at(-1)?.item,
   ).toMatchObject({
     id: "queue",

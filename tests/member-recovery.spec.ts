@@ -120,9 +120,7 @@ for (const older of [false, true]) {
     request,
   }) => {
     await request.post(origin + "/fixture/reset");
-    const setup = await (
-      await request.post(origin + "/fixture/member-gap", { data: { older } })
-    ).json();
+    await request.post(origin + "/fixture/member-gap", { data: { older } });
     await page.goto(origin);
     await openSidebar(page);
     await page
@@ -140,38 +138,16 @@ for (const older of [false, true]) {
         })
       ).ok(),
     ).toBe(true);
-    const refresh = page.waitForResponse(
-      (r) =>
-        r.url().includes("/api/read/messages?") &&
-        new URL(r.url()).searchParams.get("agent") === setup.id &&
-        !new URL(r.url()).searchParams.has("cursor"),
-    );
     await request.post(origin + "/fixture/online");
-    const retry = page.getByRole("button", { name: "Retry", exact: true });
-    if (await retry.count()) await retry.first().click();
-    const latest = await (await refresh).json();
-    expect(latest.messages).toEqual([]);
-    expect(latest.nextCursor).toBeTruthy();
-    const earlier = page.getByRole("button", {
-      name: "Load earlier messages",
-      exact: true,
-    });
-    let found = false;
-    for (let i = 0; i < 8 && !found; i++) {
-      await expect(earlier).toBeVisible();
-      const response = page.waitForResponse(
-        (r) =>
-          r.url().includes("/api/read/messages?") &&
-          new URL(r.url()).searchParams.has("cursor"),
-      );
-      await earlier.click();
-      const data = await (await response).json();
-      found = data.messages.some(
-        (m: { id: string }) => m.id === "native-gap-middle",
-      );
-    }
-    expect(found).toBe(true);
-    await page.keyboard.press("Meta+ArrowDown");
+    await expect
+      .poll(
+        async () => {
+          await page.keyboard.press("Meta+ArrowDown");
+          return page.getByText("Middle gap #150", { exact: true }).isVisible();
+        },
+        { timeout: 15000 },
+      )
+      .toBe(true);
     await expect(
       page.getByText("Middle gap #150", { exact: true }),
     ).toBeVisible();

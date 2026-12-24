@@ -265,7 +265,7 @@ test("existing Orc history preserves native item identities across pages without
     })),
   ]);
   const resumed = await app.resumeHistory("alpha", orc.threadId!, false);
-  expect(resumed.historyCursor).toBe("32");
+  expect(resumed.threadId).toBe(orc.threadId);
   const latest = await app.agentHistory(orc.id);
   const earlier = await app.agentHistory(orc.id, latest.nextCursor!);
   expect(latest.messages[0].id).toBe("native-answer");

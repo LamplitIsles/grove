@@ -27,9 +27,8 @@
   import Composer from "./Composer.svelte";
   import Questions from "./Questions.svelte";
   import { dismissedAnswerOperations, isDismissedPending, outgoing, receiptAlreadyAccepted } from "./outgoing.svelte";
-  import QuestionRecord from "./QuestionRecord.svelte";
   import * as m from "./paraglide/messages";
-  let { globalActions, showAuthors, users, detail, ready = true, queueReady = false, queueView = null, queueUser, onenqueue, oncheckqueue, onqueueaction, tree, owner, skills, now, connected, mediaConnected, workers, lastSeen, actionError, closeError, onrefresh, onstop, onupdate, onrename, onclose, onopen, onsend, onanswer, onretry, onretryuser, retryErrors = {}, dispatching = [], optimisticWorking = false }: { globalActions: Snippet; showAuthors: boolean; users?: import("./contracts").Human[]; detail: Detail; ready?: boolean; queueReady?: boolean; queueView?: import("./queue-replica").QueueView | null; queueUser: string; onenqueue: (id:string,text:string,operationId:string,refs:AttachmentRefs) => Promise<{status:"accepted" | "rejected" | "unknown"; queueProgress?:import("./queue-contract").QueueProgress; error?:string}>; oncheckqueue: (id:string,operationId:string) => Promise<import("./queue-contract").LookupFollowUpResult>; onqueueaction: (id:string,member:"cancelFollowUp" | "resumeFollowUps",operationId?:string) => Promise<void>; tree?: Agent; owner?: Agent; skills: Skill[]; now: number; connected: boolean; mediaConnected: boolean; workers: Agent[]; lastSeen?: number; actionError: string; closeError?: string; onupdate: (value: Detail) => void; onrefresh: () => Promise<void>; onstop: () => Promise<boolean>; onrename: (title: string) => Promise<string | undefined>; onclose: () => void; onopen: (id: string) => void; onsend: (agentId: string, text: string, requestId: string, refs: AttachmentRefs) => Promise<boolean>; onanswer: (answers: Answer[], operationId: string, text?: string) => Promise<void>; onretry: (id: string, delivery?: Delivery) => Promise<void>; onretryuser: (agentId:string,operationId:string,delivery?:Delivery) => Promise<void>; retryErrors?: Record<string,string>; dispatching?: string[]; optimisticWorking?: boolean; } = $props();
+  let { projection, retryTimeline, globalActions, showAuthors, users, detail, ready = true, queueReady = false, queueView = null, queueUser, onenqueue, oncheckqueue, onqueueaction, tree, owner, skills, now, connected, mediaConnected, workers, lastSeen, actionError, closeError, onrefresh, onstop, onupdate, onrename, onclose, onopen, onsend, onanswer, onretry, onretryuser, retryErrors = {}, dispatching = [], optimisticWorking = false }: { projection:import("./queue-replica").TimelineView|null; retryTimeline:()=>void; globalActions: Snippet; showAuthors: boolean; users?: import("./contracts").Human[]; detail: Detail; ready?: boolean; queueReady?: boolean; queueView?: import("./queue-replica").QueueView | null; queueUser: string; onenqueue: (id:string,text:string,operationId:string,refs:AttachmentRefs) => Promise<{status:"accepted" | "rejected" | "unknown"; queueProgress?:import("./queue-contract").QueueProgress; error?:string}>; oncheckqueue: (id:string,operationId:string) => Promise<import("./queue-contract").LookupFollowUpResult>; onqueueaction: (id:string,member:"cancelFollowUp" | "resumeFollowUps",operationId?:string) => Promise<void>; tree?: Agent; owner?: Agent; skills: Skill[]; now: number; connected: boolean; mediaConnected: boolean; workers: Agent[]; lastSeen?: number; actionError: string; closeError?: string; onupdate: (value: Detail) => void; onrefresh: () => Promise<void>; onstop: () => Promise<boolean>; onrename: (title: string) => Promise<string | undefined>; onclose: () => void; onopen: (id: string) => void; onsend: (agentId: string, text: string, requestId: string, refs: AttachmentRefs) => Promise<boolean>; onanswer: (answers: Answer[], operationId: string, text?: string) => Promise<void>; onretry: (id: string, delivery?: Delivery) => Promise<void>; onretryuser: (agentId:string,operationId:string,delivery?:Delivery) => Promise<void>; retryErrors?: Record<string,string>; dispatching?: string[]; optimisticWorking?: boolean; } = $props();
   let fullBatches = $state<Delivery[]>([]);
   let recoveryRecords = $state<Delivery[]>([]), recoveryCursor = $state<string | null | undefined>(undefined), recoveryError = $state("");
   async function loadRecoveries() {
@@ -63,14 +62,20 @@
   let pinnedImage = $state<string>();
   const expandedReports = untrack(() => transcriptPositions.get(detail.id)?.reports ?? new Set<string>());
   const closedReports = untrack(() => transcriptPositions.get(detail.id)?.closedReports ?? new Set<string>());
-  let record = $state<{item?: string; operation?: string} | null>(null);
+  let record = $state.raw<Message | null>(null);
+  const recordQuestions = $derived((projection?.questions ?? []).filter(q => record?.questionItemId
+    ? q.itemId === record.questionItemId : record?.delivery?.questionIds.includes(q.id)).sort((a,b)=>a.index-b.index));
+  $effect(()=>{
+    const pending = recordQuestions.find(q=>q.state==="unanswered");
+    if (record && connected && pending) openPending(pending.itemId);
+  });
   let pendingItem = $state<string>();
   let beforeRecord = false;
   const pendingOpen = $derived(!!questionPanels[detail.id]);
   const panelOpen = $derived(pendingOpen || !!record);
   function openRecord(message: Message) {
     if (!record) beforeRecord = pendingOpen;
-    record = message.questionItemId ? {item: message.questionItemId} : {operation: message.clientId ?? message.id};
+    record = message;
   }
   function closeRecord() { record = null; setQuestionPanel(detail.id, beforeRecord && pendingCount > 0); }
   function openPending(item?: string) { record = null; pendingItem = item; setQuestionPanel(detail.id, true); }
@@ -217,13 +222,13 @@
   {#if detail.researchQuestion}<div class="review-target">Question: {detail.researchQuestion}</div>{/if}
   {#if detail.reviewTarget}<p class="review-target">{detail.reviewTarget.profile} · {detail.reviewTarget.spec} · {detail.reviewTarget.fixedPoint} → {detail.reviewTarget.reviewedHead}</p>{/if}
   {#if closeError}<p class="detail-close-error" role="alert">{closeError}</p>{/if}
-  <div class="detail-body"><div class="dialogue-column"><div class="conversation-wrap">{#key ready ? detail.threadId ?? "live" : "pending"}<ConversationTimeline bind:this={timeline} agentId={detail.id} boundary={ready ? detail.threadId : undefined} syncRevision={detail.readingRevision ?? 0} live={ready ? timelineMessages : []} deliveries={recoveries} {ready} {connected} detailError={!ready ? actionError : ""} reports={expandedReports} {closedReports} pinned={pinnedImage} onfollow={value => follow = value} onanchor={operation=>currentAnchor=operation}>
+  <div class="detail-body"><div class="dialogue-column"><div class="conversation-wrap">{#key ready ? detail.threadId ?? "live" : "pending"}<ConversationTimeline bind:this={timeline} agentId={detail.id} boundary={detail.threadId} status={projection?.status} caughtUp={queueReady} retry={retryTimeline} live={timelineMessages} deliveries={recoveries} {ready} {connected} detailError={!ready ? actionError : ""} reports={expandedReports} {closedReports} pinned={pinnedImage} onfollow={value => follow = value} onanchor={operation=>currentAnchor=operation}>
     {#snippet header()}
     {#if !connected}<p class="host-outage" role="status">{m.host_offline()}{#if lastSeen}<br/>{m.last_seen({ time: new Date(lastSeen).toLocaleString() })}{/if}</p>{/if}
     {#if detail.closeRequest}<p class="model-note">{detail.closeRequest.reason}</p>{/if}
     {#if owner}<button class="owner-link" onclick={() => onopen(owner.id)}>{m.assigned_by({ title: owner.title })}</button>{/if}
     {#if !ready && (actionError || !connected)}<div class="detail-loading" role="status"><p>{actionError}</p>{#if actionError || !connected}<Button variant="ghost" size="sm" disabled={!connected} onclick={onrefresh}>{m.retry()}</Button>{/if}</div>{/if}
-    {#if ready && !detail.historyCursor && !detail.messages.length && !detail.questions.length}<div class="first-message"><h2>{m.first_heading()}</h2><p>{m.first_help({ project: detail.project.alias })}</p></div>{/if}
+    {#if ready && (!detail.threadId || projection?.status==="ready") && !detail.messages.length && !detail.questions.length}<div class="first-message"><h2>{m.first_heading()}</h2><p>{m.first_help({ project: detail.project.alias })}</p></div>{/if}
     {/snippet}
     {#snippet renderMessage(message: Message, grouped = false)}
       {@const author = message.author ? users?.find(person => person.id === message.author?.id) ?? message.author : undefined}
@@ -254,7 +259,7 @@
     {#if pendingCount && (!pendingOpen || record)}<Button class="pending-entry" variant="ghost" size="sm" onclick={() => openPending()}><MessageCircle />{pendingCount} pending {pendingCount === 1 ? "question" : "questions"}</Button>{/if}
     {#if panelOpen}<section class="question-panel" class:question-hidden={!panelVisible} aria-label={record ? "Questions and answers" : "Pending questions"}>
       <header class="question-panel-heading"><h2>{record ? "Questions and answers · Read only" : "Pending questions"}</h2><div class="question-header-actions">{#if detail.role === "orc" && visibleState === "working" && detail.state === "working"}<Button variant="ghost" size="icon-sm" aria-label="Stop Orc" title="Stop Orc" disabled={!ready || !connected || !detail.turnId} onclick={onstop}><Square /></Button>{/if}<Button variant="ghost" size="icon-sm" aria-label={record ? "Close" : "Collapse questions"} onclick={toggleQuestions}><X /></Button></div></header>
-      {#if record}<QuestionRecord peerOrAgent={detail.id} params={{agent: detail.id, ...record}} {connected} onpending={openPending} />{/if}
+      {#if record}{#if recordQuestions.length}<Questions agentId={detail.id} questions={recordQuestions} readonly />{:else if projection?.status==="loading"}<p role="status">{m.loading()}</p>{:else}<div class="question-load"><p role="status">Question record unavailable.</p><Button variant="secondary" size="sm" disabled={!connected} onclick={retryTimeline}>{m.retry()}</Button></div>{/if}{/if}
       <div class:question-hidden={!!record} class="pending-content">
         {#if questionError || batchError}<div class="question-load"><p class="inline-error" role="alert">{questionError || batchError}</p><Button variant="secondary" size="sm" disabled={!connected} onclick={() => questionRevision++}>Retry</Button></div>{/if}
         {#if questionLoading && !shownQuestions.length}<p class="question-load" role="status">Loading questions…</p>{:else if !shownQuestions.length && !questionError}<p class="question-load" role="status">{!connected ? "Reconnect to load questions." : "No pending questions."}</p>{/if}
@@ -265,7 +270,7 @@
     <div class:question-hidden={panelVisible}>
     {#if detail.role === "orc"}<Composer suspended={panelVisible} {queueReady} {queueView} {queueUser} {onenqueue} {oncheckqueue} {onqueueaction} agentId={detail.id} project={detail.project.alias} centralSkills={!!detail.project.environment && detail.project.environment.id!=="local"} allowFiles={!detail.project.environment || detail.project.environment.id === "local"} {skills} connected={connected && ready} working={visibleState === "working" && detail.state === "working" && !!detail.turnId} stopping={detail.state === "stopping"} {onstop} {onsend} onbeginSend={beginPosition} onpositionSent={positionSent} />{:else}<footer class="read-only"><p>{m.read_only()}</p>{#if owner}<button onclick={() => onopen(owner.id)}>{m.through_orc()}</button>{/if}</footer>{/if}
     </div>
-  </div></div>{#if detail.role==="orc"}<MessageOutline agent={detail.id} revision={JSON.stringify([detail.readingRevision,detail.deliveries.map(d=>[d.id,d.status])])} {connected} {showAuthors} {users} bind:open={outlineOpen} current={currentAnchor} onselect={async operation=>timeline?.locate(operation)} oncancel={()=>timeline?.cancelNavigation()} onclose={()=>outlineTrigger?.focus({preventScroll:true})} />{/if}</div>
+  </div></div>{#if detail.role==="orc"}<MessageOutline messages={timelineMessages} deliveries={recoveries} loading={projection?.status==="loading"} {connected} {showAuthors} {users} bind:open={outlineOpen} current={currentAnchor} onselect={async operation=>timeline?.locate(operation)} oncancel={()=>timeline?.cancelNavigation()} onclose={()=>outlineTrigger?.focus({preventScroll:true})} />{/if}</div>
   {#if navigation.preview && !navigation.surfaces.includes("history-preview")}<div class:preview-hidden={navigation.surfaces.at(-1) !== "file-preview"}><FilePreview {connected} agent={navigation.preview.agent} href={navigation.preview.href} onclose={() => void back()} /></div>{/if}
 </aside>
 

@@ -12,7 +12,6 @@ import {
   inputs,
   jsonValue,
   type Method,
-  type View,
   type GroveResult,
 } from "../src/chord-contract";
 const MAX_FRAME = 2 * 1024 * 1024;
@@ -99,7 +98,7 @@ function connect(socket: ServerWebSocket<SocketData>) {
           dirty = true;
           continue;
         }
-        const next = jsonValue<View>({
+        const next = jsonValue({
           snapshot: presentSnapshot(),
           details,
           ...users(),
@@ -121,7 +120,7 @@ function connect(socket: ServerWebSocket<SocketData>) {
     view = self.state(
       "view",
       {},
-      jsonValue<View>({ snapshot: presentSnapshot(), details: {}, ...users() }),
+      jsonValue({ snapshot: presentSnapshot(), details: {}, ...users() }),
     );
     return {
       variant: "default" as const,
@@ -150,17 +149,17 @@ function connect(socket: ServerWebSocket<SocketData>) {
               )
                 background.push(id);
               else {
-                await app.synchronizeDetail(id).catch(() => app.detail(id));
                 await app.reconcileSettings(id).catch(() => {});
               }
             }
             if (gen === generation && !disposed) {
               selection = p.ids;
               unobserve();
-              unobserve = () => {};
+              unobserve = selection[0]
+                ? app.prioritizeTimeline(selection[0])
+                : () => {};
               await refresh();
               for (const id of background) {
-                void app.synchronizeDetail(id).catch(() => {});
                 void app.reconcileSettings(id).catch(() => {});
               }
             }

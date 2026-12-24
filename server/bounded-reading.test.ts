@@ -12,9 +12,10 @@ import {
   memberPresetsFixtureSync,
 } from "./testing";
 import { servePeer } from "./http";
+import { timelineView, untilTimeline } from "./timeline-testing";
 import { openGrove, MAX_FRAME } from "../src/chord-client";
 import { socketWithHeaders } from "./socket-testing";
-import { encodedBytes, LIVE_BYTES, PAGE_BYTES } from "./conversation-reading";
+import { PAGE_BYTES } from "./conversation-reading";
 import type { Message, Detail } from "../src/contracts";
 import type { View } from "../src/chord-contract";
 const cleanups: (() => void)[] = [];
@@ -72,20 +73,15 @@ test("HTTP history retains classifications and report identity through native as
     { id: "r", role: "assistant", text: "result", at: 3, kind: "result" },
     { id: "unknown", role: "assistant", text: "unknown", at: 4 },
   ]);
-  const id = qualify(f.service.identity.id, a.id);
-  for (const path of [
-    `/messages?agent=${encodeURIComponent(id)}`,
-    `/messages?project=alpha&thread=${a.threadId}`,
-  ]) {
-    const page = await (await f.request(path)).json();
-    expect(page.messages.map((m: Message) => m.kind)).toEqual([
-      "progress",
-      undefined,
-      "result",
-      undefined,
-    ]);
-    expect(page.messages[1].delivery?.id).toBe("start");
-  }
+  const path = `/messages?project=alpha&thread=${a.threadId}`;
+  const page = await (await f.request(path)).json();
+  expect(page.messages.map((m: Message) => m.kind)).toEqual([
+    "progress",
+    undefined,
+    "result",
+    undefined,
+  ]);
+  expect(page.messages[1].delivery?.id).toBe("start");
 });
 test("native client identity associates equal reports in one turn across arrival/admission order, legacy and restart", async () => {
   const f = fixture(),
@@ -188,12 +184,11 @@ test("actual owning-Peer HTTP rejects unauthorized/mismatched reads, admits pref
     at: i + 1,
   }));
   f.runtime.historyItems.set(a.threadId!, messages);
-  const path = `/messages?agent=${encodeURIComponent(id)}`;
+  const path = `/messages?project=alpha&thread=${a.threadId}`;
   expect(
     (await f.request(path, { Origin: "https://foreign.invalid" })).status,
   ).toBe(403);
   expect((await f.request(path, { "X-Grove-Peer": "wrong" })).status).toBe(403);
-  expect((await f.request(`/messages?agent=other:${a.id}`)).status).toBe(400);
   const preflight = await fetch(f.origin + "/api/read" + path, {
     method: "OPTIONS",
     headers: {
@@ -289,10 +284,7 @@ test("full real Chord frames stay bounded on select, continuous growth, reselect
   }
   const client = await connect();
   await until(() => !!view?.details[id]);
-  expect(encodedBytes(view!.details[id].messages)).toBeLessThanOrEqual(
-    LIVE_BYTES,
-  );
-  expect(view!.details[id].messages.at(-1)?.id).toBe("old-159");
+  expect(view!.details[id].messages).toEqual([]);
   for (let i = 0; i < 130; i++) {
     const message: Message = {
       id: `live-${i}`,
@@ -316,8 +308,7 @@ test("full real Chord frames stay bounded on select, continuous growth, reselect
     f.runtime.emit(a.id, { type: "completed", turnId, status: "completed" });
     if (i % 10 === 0) await Bun.sleep(5);
   }
-  await until(() => view?.details[id]?.messages.at(-1)?.id === "live-129");
-  expect(view!.details[id].messages.at(-1)?.bodyRef).toBe("live-129");
+  expect(view!.details[id].messages).toEqual([]);
   f.runtime.sendOverride = async () => {
     throw new Error("unknown");
   };
@@ -368,7 +359,7 @@ test("full real Chord frames stay bounded on select, continuous growth, reselect
   };
   f.runtime.historyItems.get(thread)!.push(newer);
   await connect();
-  await until(() => view?.details[id]?.messages.at(-1)?.id === newer.id);
+  expect(view!.details[id].messages).toEqual([]);
   expect(Math.max(...sizes)).toBeLessThan(MAX_FRAME / 2);
   console.log(
     `bounded Chord: ${sizes.length} real frames, maximum ${Math.max(...sizes)} bytes; limit ${MAX_FRAME}`,
@@ -417,7 +408,7 @@ test("selection merges arrivals during native read; late native item replaces on
     await gate.promise;
     return page;
   };
-  const selecting = f.app.synchronizeDetail(a.id);
+  f.app.startTimeline();
   await Bun.sleep(5);
   f.runtime.emit(a.id, {
     type: "item",
@@ -430,7 +421,8 @@ test("selection merges arrivals during native read; late native item replaces on
     },
   });
   gate.resolve();
-  const detail = await selecting;
+  await untilTimeline(() => timelineView(f.app, a.id).status === "ready");
+  const detail = timelineView(f.app, a.id);
   expect(detail.messages.map((m) => m.id)).toEqual([
     "older",
     "after-native",
@@ -464,7 +456,7 @@ test("native history confirms an unknown operation outside the realtime window w
       at: 2 + i,
     })),
   ]);
-  await f.app.synchronizeDetail(a.id);
+  await f.app.agentHistory(a.id);
   expect(f.app.lookup(a.id, "old-operation")).toBeNull();
   let cursor: string | undefined;
   do {
@@ -478,7 +470,7 @@ test("native history confirms an unknown operation outside the realtime window w
   ).rejects.toThrow("rejected");
 });
 
-test("native CLI images are restored before select/reconnect projection and remain owning-Peer readable", async () => {
+test("native images are read only on demand and remain retryable after a missing original", async () => {
   const f = fixture(),
     a = await f.app.createOrc("alpha");
   await f.app.send(a.id, "open", "open");
@@ -493,7 +485,7 @@ test("native CLI images are restored before select/reconnect projection and rema
       expect(thread).toBe(a.threadId!);
       expect(image).toBe("b".repeat(64));
       restores++;
-      return restores === 1
+      return restores > 1
         ? new File([bytes], "cli.png", { type: "image/png" })
         : null;
     },
@@ -518,45 +510,82 @@ test("native CLI images are restored before select/reconnect projection and rema
     },
   ]);
   const id = qualify(f.service.identity.id, a.id);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let view: View | undefined;
-    const client = await openGrove(
-      socketWithHeaders(f.origin.replace(/^http/, "ws") + "/api/socket", {
-        Origin: f.origin,
-      }),
-      (v) => {
-        view = v;
-      },
-      () => {},
-    );
-    cleanups.push(() => client.close());
-    await client.call("select", { ids: [id] });
-    await until(() => !!view?.details[id]);
-    const message = view!.details[id].messages.find(
-      (m) => m.id === "cli-image",
-    )!;
-    expect(message.images![0].availability).toBeUndefined();
-    expect(message.images![0].width).toBe(8);
-    expect(encodedBytes(view!.details[id].messages)).toBeLessThanOrEqual(
-      LIVE_BYTES,
-    );
-    const media = await fetch(
-      `${f.origin}/api/images/${message.images![0].id}/original?agent=${encodeURIComponent(id)}`,
+  f.app.startTimeline();
+  await untilTimeline(() => timelineView(f.app, a.id).status === "ready");
+  const message = timelineView(f.app, a.id).messages.find(
+    (m) => m.id === "cli-image",
+  )!;
+  const ref = message.images![0];
+  expect(restores).toBe(0);
+  expect(ref.availability).toBeUndefined();
+  expect(ref.id).not.toBe("b".repeat(64));
+  expect((await f.app.agentHistory(a.id)).messages[0].images).toEqual(
+    message.images,
+  );
+  expect(restores).toBe(0);
+  const get = (agent: string, kind = "original") =>
+    fetch(
+      `${f.origin}/api/images/${ref.id}/${kind}?agent=${encodeURIComponent(agent)}`,
       { headers: { Origin: f.origin, "X-Grove-Peer": f.service.identity.id } },
     );
-    expect(media.ok).toBe(true);
-    expect(
-      await sharp(Buffer.from(await media.arrayBuffer()))
-        .raw()
-        .toBuffer(),
-    ).toEqual(await sharp(bytes).raw().toBuffer());
-    const http = await (
-      await f.request(`/messages?agent=${encodeURIComponent(id)}`)
-    ).json();
-    expect(http.messages[0].images).toEqual(message.images);
-    client.close();
-  }
-  expect(restores).toBe(1);
+  const other = await f.app.createOrc("beta");
+  expect((await get(qualify(f.service.identity.id, other.id))).ok).toBe(false);
+  expect(restores).toBe(0);
+  expect((await get(id)).status).toBe(404);
+  const media = await get(id);
+  expect(media.ok).toBe(true);
+  expect(
+    await sharp(Buffer.from(await media.arrayBuffer()))
+      .raw()
+      .toBuffer(),
+  ).toEqual(await sharp(bytes).raw().toBuffer());
+  expect((await get(id, "preview")).headers.get("content-type")).toBe(
+    "image/webp",
+  );
+  expect(restores).toBe(3);
+
+  // The native page still contains the old image. Only the latest committed
+  // projection may authorize it, including after a read has already started.
+  const reading = Promise.withResolvers<void>(),
+    gate = Promise.withResolvers<void>();
+  Object.assign(f.runtime, {
+    historyImage: async () => {
+      restores++;
+      reading.resolve();
+      await gate.promise;
+      return new File([bytes], "cli.png", { type: "image/png" });
+    },
+  });
+  const patch = {
+    threadId: a.threadId!,
+    status: "ready" as const,
+    remove: [],
+    upsert: [],
+  };
+  const request = get(id);
+  await reading.promise;
+  f.app.timeline.replay(a.id, {
+    ...patch,
+    upsert: [{ position: 1, item: { ...message, images: undefined } }],
+  });
+  gate.resolve();
+  expect((await request).status).toBe(404);
+  expect((await get(id)).status).toBe(404);
+  f.app.timeline.replay(a.id, {
+    ...patch,
+    upsert: [{ position: 1, item: message }],
+  });
+  expect((await get(id)).ok).toBe(true);
+  f.app.timeline.replay(a.id, { ...patch, remove: [message.id] });
+  expect((await get(id)).status).toBe(404);
+  f.app.timeline.replay(a.id, null);
+  f.app.timeline.replay(a.id, {
+    ...patch,
+    threadId: "different-thread",
+    upsert: [{ position: 1, item: message }],
+  });
+  expect((await get(id)).status).toBe(404);
+  expect(restores).toBe(5);
 });
 
 test("recovery cursor survives confirmation and deletion including its anchor without skipping ledger identities", async () => {
@@ -753,10 +782,8 @@ test("browser history filters identified Orc reports without changing pagination
   others.splice(40, 0, report);
   f.runtime.historyItems.set(thread, others);
   const id = qualify(f.service.identity.id, orc.id);
-  for (const query of [
-    `agent=${encodeURIComponent(id)}`,
-    `project=alpha&thread=${encodeURIComponent(thread)}`,
-  ]) {
+  {
+    const query = `project=alpha&thread=${encodeURIComponent(thread)}`;
     let cursor: string | null = null;
     const result: Message[] = [];
     do {
@@ -817,10 +844,9 @@ test("browser history filters identified Orc reports without changing pagination
   expect(
     member.messages.some((m) => m.text.includes("Member assignment visible")),
   ).toBe(true);
-  const memberId = qualify(f.service.identity.id, worker.id);
-  const memberPage = await (
-    await f.request(`/messages?agent=${encodeURIComponent(memberId)}`)
-  ).json();
+  f.app.startTimeline();
+  await untilTimeline(() => timelineView(f.app, worker.id).status === "ready");
+  const memberPage = timelineView(f.app, worker.id);
   expect(
     memberPage.messages.some((m: Message) =>
       m.text.includes("Member assignment visible"),
@@ -1019,12 +1045,9 @@ test("browser recovery filters member statuses without losing non-member pages o
   expect(
     view!.snapshot.agents.find((a) => a.id === agentId)?.recoveryCount,
   ).toBe(107);
-  const memberId = encodeURIComponent(
-    qualify(f.service.identity.id, worker.id),
-  );
-  const memberPage = await (
-    await f.request(`/messages?agent=${memberId}`)
-  ).json();
+  f.app.startTimeline();
+  await untilTimeline(() => timelineView(f.app, worker.id).status === "ready");
+  const memberPage = timelineView(f.app, worker.id);
   expect(
     memberPage.messages.some((m: Message) =>
       m.text.includes("Member task visible"),
@@ -1065,7 +1088,9 @@ test("forwarded member question keeps native routing while browser history hides
   expect(native).toBeDefined();
   expect(f.runtime.inputs.filter((i) => i.clientId === op)).toHaveLength(1);
   const id = encodeURIComponent(qualify(f.service.identity.id, orc.id));
-  const page = await (await f.request(`/messages?agent=${id}`)).json();
+  f.app.startTimeline();
+  await untilTimeline(() => timelineView(f.app, orc.id).status === "ready");
+  const page = timelineView(f.app, orc.id);
   expect(page.messages.some((m: Message) => m.clientId === op)).toBe(false);
   expect(
     (await f.request(`/body?agent=${id}&item=${encodeURIComponent(native.id)}`))

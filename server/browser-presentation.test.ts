@@ -95,7 +95,8 @@ test("browser hides all member report states without guessing identity", () => {
   expect(visible.find((m) => m.id === "question")?.delivery).toBeUndefined();
   expect(browserRecoveries(deliveries)).toEqual([]);
   const member = { role: "worker", messages, deliveries } as Detail;
-  expect(browserDetail(member)).toBe(member);
+  expect(browserDetail(member)).not.toHaveProperty("messages");
+  expect(browserDetail(member).deliveries).toEqual(deliveries);
   expect(messages).toHaveLength(24);
   expect(deliveries).toHaveLength(18);
 });

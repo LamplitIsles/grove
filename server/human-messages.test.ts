@@ -6,7 +6,7 @@ import { Workspace } from "./workspace";
 import { FakeRuntime, fixtureProjects } from "./testing";
 import { authUsers } from "./schema";
 import { HostService } from "./hosts";
-import { detailSchema, snapshotSchema } from "../src/chord-contract";
+import { snapshotSchema } from "../src/chord-contract";
 
 test("authors and independent participant times survive messages, agent activity, and restart", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grove-human-test-"));
@@ -39,7 +39,7 @@ test("authors and independent participant times survive messages, agent activity
     const orc = await app.createOrc("alpha");
     await app.send(orc.id, "hello", "a1", undefined, "a");
     await app.send(orc.id, "world", "b1", undefined, "b");
-    const detail = detailSchema.parse(app.detail(orc.id));
+    const detail = app.detail(orc.id);
     expect(detail.messages.find((m) => m.clientId === "a1")?.author?.name).toBe(
       "Alice",
     );
@@ -111,10 +111,9 @@ test("authors and independent participant times survive messages, agent activity
     app.dispose();
     app = make();
     expect(app.store.participants(orc.id)).toEqual(before);
-    await app.synchronizeDetail(orc.id);
     expect(
-      app.detail(orc.id).messages.find((m) => m.clientId === "a1")?.author
-        ?.name,
+      (await app.agentHistory(orc.id)).messages.find((m) => m.clientId === "a1")
+        ?.author?.name,
     ).toBe("Alice");
   } finally {
     app.dispose();

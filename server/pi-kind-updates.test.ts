@@ -1,3 +1,4 @@
+import { timelineView, untilTimeline } from "./timeline-testing";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,7 +38,7 @@ test("late Pi classification updates an existing entry and survives a stale in-f
     });
     await app.send(agent.id, "start", "operation");
     const turnId = app.detail(agent.id).turnId!;
-    const emit = (id: string, kind?: "progress") =>
+    const emit = (id: string, kind?: "progress" | "result") =>
       runtime.emit(agent.id, {
         type: "item",
         turnId,
@@ -60,11 +61,13 @@ test("late Pi classification updates an existing entry and survives a stale in-f
       await gate.promise;
       return page;
     };
-    const sync = app.synchronizeDetail(agent.id);
+    app.startTimeline();
+    const view = () => timelineView(app, agent.id);
     await started.promise;
     emit("during", "progress");
     gate.resolve();
-    expect((await sync).messages.find((m) => m.id === "during")?.kind).toBe(
+    await untilTimeline(() => view().status === "ready");
+    expect(view().messages.find((m) => m.id === "during")?.kind).toBe(
       "progress",
     );
     expect(
@@ -76,7 +79,6 @@ test("late Pi classification updates an existing entry and survives a stale in-f
       turnId,
       item: { id: "large", type: "agentMessage", text: longText },
     });
-    await app.synchronizeDetail(agent.id);
     expect(
       app.detail(agent.id).messages.find((m) => m.id === "large")?.bodyRef,
     ).toBe("large");
@@ -93,9 +95,11 @@ test("late Pi classification updates an existing entry and survives a stale in-f
     expect(
       app.detail(agent.id).messages.find((m) => m.id === "large")?.kind,
     ).toBe("progress");
-    emit("terminal");
+    emit("terminal", "result");
+    expect(view().messages.at(-1)?.kind).toBe("result");
     runtime.emit(agent.id, { type: "completed", turnId, status: "completed" });
     emit("terminal", "progress");
+    expect(view().messages.at(-1)?.kind).toBe("progress");
     expect(
       app.detail(agent.id).messages.find((m) => m.id === "terminal")?.kind,
     ).toBe("progress");

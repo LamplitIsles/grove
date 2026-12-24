@@ -251,10 +251,9 @@ function rememberAccepted(agentId: string, id: string) {
 const matchesNative = (message: Message, operation: string) =>
   message.role === "user" &&
   !message.provisional &&
-  (message.clientId === operation ||
-    (!message.clientId && message.id === operation));
+  message.clientId === operation;
 
-// History pages, not only the current detail window, can prove native arrival.
+// A materialized native row proves that its temporary local input can retire.
 export function observeNativeMessages(agentId: string, messages: Message[]) {
   if (
     !outgoing.entries.some(
@@ -274,12 +273,7 @@ export function observeNativeMessages(agentId: string, messages: Message[]) {
 
 export function observeOutgoing(detail: Detail) {
   for (const delivery of detail.deliveries)
-    if (
-      delivery.status === "sent" ||
-      detail.messages.some((m) => matchesNative(m, delivery.id))
-    )
-      rememberAccepted(detail.id, delivery.id);
-  observeNativeMessages(detail.id, detail.messages);
+    if (delivery.status === "sent") rememberAccepted(detail.id, delivery.id);
   outgoing.entries = outgoing.entries.filter((o) => {
     if (o.agentId !== detail.id) return true;
     const d = detail.deliveries.find((d) => d.id === o.id);

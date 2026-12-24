@@ -49,7 +49,7 @@ test("official codemode executes official MCP direct/deferred/codemode tools and
       ]);
       const evidence = out
         .split("\n")
-        .find((line) => line.startsWith("Pi navigation counters"));
+        .find((line) => line.startsWith("Pi history counters"));
       if (evidence) console.log(evidence);
       expect({ code, output: code ? out + err : "" }).toEqual({
         code: 0,
@@ -499,24 +499,14 @@ test("official codemode executes official MCP direct/deferred/codemode tools and
   const beforeFiles = await (
     await import("node:fs/promises")
   ).readdir(join(agentDir, "grove-durable"));
-  const targetWindow = await readonly.messageWindow(handle.threadId, {
-    operation: "operation",
-  });
-  expect(
-    targetWindow.messages.find((m) => m.id === targetWindow.target)?.clientId,
-  ).toBe("operation");
-  let next = targetWindow.newerCursor;
-  const navigated = [...targetWindow.messages];
-  for (let i = 0; next && i < 10; i++) {
-    const page = await readonly.messageWindow(handle.threadId, {
-      cursor: next,
-      direction: "newer",
-    });
-    navigated.push(...page.messages);
-    next = page.newerCursor;
-  }
-  expect(navigated.at(-1)?.text).toBe("owned page 250");
-  expect(new Set(navigated.map((m) => m.id)).size).toBe(navigated.length);
+  let older: string | undefined;
+  const ids: string[] = [];
+  do {
+    const page = await readonly.historyMessages(handle.threadId, older);
+    ids.unshift(...page.messages.map((m) => m.id));
+    older = page.nextCursor ?? undefined;
+  } while (older);
+  expect(new Set(ids).size).toBe(ids.length);
   expect(requests).toBe(calls);
   expect(await readFile(log, "utf8")).toBe(previousLog);
   expect(await readFile(nativePath)).toEqual(beforeNavigation);
@@ -526,7 +516,7 @@ test("official codemode executes official MCP direct/deferred/codemode tools and
     ).readdir(join(agentDir, "grove-durable")),
   ).toEqual(beforeFiles);
   console.log(
-    "Pi navigation counters",
+    "Pi history counters",
     JSON.stringify({
       preparationProviderCalls: calls,
       readingProviderCalls: requests - calls,

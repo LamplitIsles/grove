@@ -32,8 +32,9 @@ export function browserMessages(
   });
 }
 
-export function browserDetail(detail: Detail, recoveryCount?: number): Detail {
+export function browserDetail(detail: Detail, recoveryCount?: number) {
   const {
+    messages: _messages,
     followUps: _followUps,
     canContinueFollowUps: _canContinue,
     ...browser
@@ -42,7 +43,6 @@ export function browserDetail(detail: Detail, recoveryCount?: number): Detail {
   return {
     ...browser,
     recoveryCount: recoveryCount ?? detail.recoveryCount,
-    messages: browserMessages(detail.messages, detail.deliveries),
     deliveries: detail.deliveries.filter((d) => !memberDelivery(d)),
   };
 }

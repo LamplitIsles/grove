@@ -91,9 +91,6 @@ for (const width of [1440, 390]) {
     }
     await page.getByRole("option", { name: "Fixture", exact: true }).click();
     await createSession(page);
-    const id = await page.evaluate(
-      () => history.state.grove.details.at(-1) as string,
-    );
     const requests = async () => {
       const r = await page.request.get(origin + "/fixture/requests");
       expect(r.status()).toBe(200);
@@ -152,16 +149,8 @@ for (const width of [1440, 390]) {
     expect(
       await (await page.request.get(origin + "/fixture/inputs")).json(),
     ).toEqual([]);
-    const read = await page.request.get(
-      origin + "/api/read/messages?" + new URLSearchParams({ agent: id }),
-      { headers: { Origin: origin, "X-Grove-Peer": id.split(":")[0] } },
-    );
-    expect(read.status()).toBe(400);
-    expect((await read.json()).error).toBe(
-      "JSON-RPC error -32601: thread/items/list is not supported yet",
-    );
     await expect(page.locator(".history-controls [role=alert]")).toHaveText(
-      "JSON-RPC error -32601: thread/items/list is not supported yet",
+      "Could not load conversation history.",
     );
     await input.fill("Newer draft");
     await expect(
@@ -189,7 +178,6 @@ for (const width of [1440, 390]) {
         nativeSendCalls: 0,
         ordinaryTurns: 0,
         threadStarts: 1,
-        readStatus: 400,
         settledMs,
       }),
     );
@@ -223,9 +211,6 @@ test("attempted input stays unknown across restart and read failure without repl
   await newSession(page);
   await page.getByRole("option", { name: "Fixture", exact: true }).click();
   await createSession(page);
-  const id = await page.evaluate(
-    () => history.state.grove.details.at(-1) as string,
-  );
   const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
   await input.fill("Unknown owned input");
   await input.press("Enter");
@@ -240,14 +225,6 @@ test("attempted input stays unknown across restart and read failure without repl
           .length,
     )
     .toBe(1);
-  const read = await page.request.get(
-    origin + "/api/read/messages?" + new URLSearchParams({ agent: id }),
-    { headers: { Origin: origin, "X-Grove-Peer": id.split(":")[0] } },
-  );
-  expect(read.status()).toBe(400);
-  expect((await read.json()).error).toBe(
-    "JSON-RPC error -32601: thread/items/list is not supported yet",
-  );
   expect(
     (
       await page.request.post(origin + "/fixture/control", {
@@ -321,9 +298,6 @@ test("resumed empty thread admits first input while unsupported history stays ac
   await newSession(page);
   await page.getByRole("option", { name: "Fixture", exact: true }).click();
   await createSession(page);
-  const id = await page.evaluate(
-    () => history.state.grove.details.at(-1) as string,
-  );
   // Native resume is available with its default null cursor; only reading fails.
   expect(
     (
@@ -378,16 +352,8 @@ test("resumed empty thread admits first input while unsupported history stays ac
         r.method === "thread/resume" && r.threadId === "thread-fake",
     ).length,
   ).toBeGreaterThan(0);
-  const read = await page.request.get(
-    origin + "/api/read/messages?" + new URLSearchParams({ agent: id }),
-    { headers: { Origin: origin, "X-Grove-Peer": id.split(":")[0] } },
-  );
-  expect(read.status()).toBe(400);
-  expect((await read.json()).error).toBe(
-    "JSON-RPC error -32601: thread/items/list is not supported yet",
-  );
   await expect(page.locator(".history-controls [role=alert]")).toHaveText(
-    "JSON-RPC error -32601: thread/items/list is not supported yet",
+    "Could not load conversation history.",
   );
   await expect(
     page
@@ -409,7 +375,6 @@ test("resumed empty thread admits first input while unsupported history stays ac
       nativeInputs: native.length,
       nativeSendCalls: 1,
       ordinaryTurns: 1,
-      readStatus: 400,
     }),
   );
 });

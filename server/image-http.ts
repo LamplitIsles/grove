@@ -16,10 +16,14 @@ export async function imageHttp(
       url.pathname,
     );
     if (match && request.method === "GET") {
-      const image = service.media(agent, match[1], match[2] === "preview");
+      const image = await service.media(
+        agent,
+        match[1],
+        match[2] === "preview",
+      );
       if (!image) return respond({ error: "Image missing or unreadable" }, 404);
       headers.set("Content-Type", image.mediaType);
-      return new Response(image.bytes, { headers });
+      return new Response(new Uint8Array(image.bytes), { headers });
     }
     return respond({ error: "Image action not found" }, 404);
   } catch (error) {

@@ -55,7 +55,6 @@ async function unit(name: string, color: string, origin: () => string) {
   const history = {
     delay: 0,
     fail: false,
-    skipDetailSync: false,
     reads: [] as (string | undefined)[],
   };
   const readHistory = runtime.historyMessages.bind(runtime);
@@ -64,12 +63,6 @@ async function unit(name: string, color: string, origin: () => string) {
     if (history.delay) await Bun.sleep(history.delay);
     if (history.fail) throw new Error("Fixture history unavailable");
     return readHistory(threadId, cursor);
-  };
-  const readWindow = runtime.messageWindow.bind(runtime);
-  runtime.messageWindow = async (thread, read) => {
-    if (history.delay) await Bun.sleep(history.delay);
-    if (history.fail) throw new Error("Fixture navigation unavailable");
-    return readWindow(thread, read);
   };
   const memberPresets = memberPresetsFixtureSync(join(cwd, "config"), {
     name: "Codex only",
@@ -214,132 +207,16 @@ async function unit(name: string, color: string, origin: () => string) {
     name,
     origin,
   });
-  const synchronize = service.synchronizeDetail.bind(service);
-  service.synchronizeDetail = (id) =>
-    history.skipDetailSync ? service.detail(id) : synchronize(id);
-  // Test-only Chord provider patches exercise growing text on the same message
-  // ID. Native final answers remain buffered until completion in Workspace.
-  const patches = new Map<string, string>();
-  let largeHover: { id: string; deliveryId: string } | undefined;
-  let memberAnchor:
-    | { id: string; confirmed: boolean; combined?: boolean }
-    | undefined;
-  const readers = new Set<() => void>();
-  const detail = service.detail.bind(service),
-    subscribe = service.subscribe.bind(service);
-  service.detail = async (id) => {
-    const value = await detail(id),
-      text = patches.get(id);
-    if (memberAnchor?.id === id) {
-      const delivery = {
-        id: "anchor-member",
-        source: "worker" as const,
-        status: "sent" as const,
-        text: "Member delivery",
-        at: 1000,
-        questionIds: [],
-      };
-      return {
-        ...value,
-        deliveries: [...value.deliveries, delivery],
-        messages: [
-          ...value.messages,
-          {
-            id: delivery.id,
-            clientId: delivery.id,
-            provisional: !memberAnchor.confirmed,
-            role: "user" as const,
-            text: "Member delivery",
-            at: delivery.at,
-            delivery,
-          },
-          ...(memberAnchor.combined
-            ? [
-                {
-                  id: "combined-progress",
-                  role: "assistant" as const,
-                  kind: "progress" as const,
-                  text: "Work currently being read. ".repeat(30),
-                  at: 1001,
-                },
-                {
-                  id: "combined-user",
-                  role: "user" as const,
-                  text: "User input after progress",
-                  at: 1002,
-                },
-                ...(memberAnchor.confirmed
-                  ? [
-                      {
-                        id: "combined-result",
-                        role: "assistant" as const,
-                        kind: "result" as const,
-                        text: "Combined update result",
-                        at: 1003,
-                      },
-                    ]
-                  : []),
-              ]
-            : []),
-          ...Array.from({ length: 12 }, (_, index) => ({
-            id: `anchor-after-${index}`,
-            role: "assistant" as const,
-            text:
-              `Reading anchor ${index} ${memberAnchor!.confirmed ? "confirmed" : "uncertain"}\n\n` +
-              "Paragraph text for a stable reading position. ".repeat(18),
-            at: 2000 + index,
-          })),
-          ...(memberAnchor.combined && memberAnchor.confirmed
-            ? Array.from({ length: 12 }, (_, index) => ({
-                id: `combined-tail-${index}`,
-                role: "assistant" as const,
-                text: "Extra room after the result. ".repeat(35),
-                at: 3000 + index,
-              }))
-            : []),
-        ],
-      };
-    }
-    if (largeHover?.id === id) {
-      const delivery = value.deliveries.find(
-        (item) => item.id === largeHover?.deliveryId,
-      );
-      if (!delivery) throw new Error("Fixture delivery missing");
-      return {
-        ...value,
-        messages: [
-          {
-            id: delivery.id,
-            clientId: delivery.id,
-            role: "user" as const,
-            text: "Oversized member report",
-            at: delivery.at,
-            bodyRef: "large-member-body",
-            delivery,
-          },
-        ],
-      };
-    }
-    return text === undefined
-      ? value
-      : {
-          ...value,
-          messages: value.messages.map((message) =>
-            message.id === "live-item" ? { ...message, text } : message,
-          ),
-        };
-  };
-  service.subscribe = (listener) => {
-    readers.add(listener);
-    const unsubscribe = subscribe(listener);
-    return () => {
-      readers.delete(listener);
-      return unsubscribe();
-    };
-  };
+  // A synthetic native correction must travel through the same projection
+  // as the original message, including when its conversation is unselected.
   const patch = (id: string, text: string) => {
-    patches.set(id, text);
-    for (const reader of readers) reader();
+    const a = runtime.agents.get(id.split(":")[1])!;
+    const item = runtime.historyItems
+      .get(a.threadId!)
+      ?.find((m) => m.id === "live-item");
+    if (!item) throw new Error("Missing fixture item");
+    item.text = text;
+    app.timeline.refresh(a);
   };
   const auth = process.env.PREVIEW_AUTH
     ? new GroveAuth(app.store, join(cwd, "state"), origin())
@@ -394,17 +271,6 @@ async function unit(name: string, color: string, origin: () => string) {
     patch,
     setOrganizationRemoteUnavailable: (value: boolean) => {
       organizationRemoteUnavailable = value;
-    },
-    setLargeHover: (value: { id: string; deliveryId: string }) => {
-      largeHover = value;
-    },
-    setMemberAnchor: (value: {
-      id: string;
-      confirmed: boolean;
-      combined?: boolean;
-    }) => {
-      memberAnchor = value;
-      for (const reader of readers) reader();
     },
   };
 }
@@ -654,21 +520,6 @@ const server = Bun.serve({
       });
     }
     if (
-      url.pathname === "/fixture/member-anchor" &&
-      request.method === "POST"
-    ) {
-      local.history.skipDetailSync = true;
-      local.setMemberAnchor(await request.json());
-      return Response.json({ ok: true });
-    }
-    if (
-      url.pathname === "/fixture/hover-large-report" &&
-      request.method === "POST"
-    ) {
-      local.setLargeHover(await request.json());
-      return Response.json({ ok: true });
-    }
-    if (
       url.pathname === "/fixture/bootstrap" &&
       request.method === "POST" &&
       local.auth
@@ -759,7 +610,6 @@ const server = Bun.serve({
         }
       ).state.agents.find((a) => a.id === body.id.split(":")[1])!;
       owner.messages = [];
-      owner.readingRevision = body.revision ?? 0;
       local.history.fail = body.fail ?? true;
       if (body.continuation)
         local.runtime.historyItems.get(owner.threadId!)!.push({
@@ -913,8 +763,6 @@ const server = Bun.serve({
       const target = local;
       if (body.delay !== undefined) target.history.delay = body.delay;
       if (body.fail !== undefined) target.history.fail = body.fail;
-      if (body.skipDetailSync !== undefined)
-        target.history.skipDetailSync = body.skipDetailSync;
       return Response.json(target.history);
     }
     if (url.pathname === "/fixture/history-live" && request.method === "POST") {

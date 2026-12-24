@@ -1,13 +1,16 @@
 import { Events, makeSchema, Schema, State } from "@livestore/livestore";
-import { queueSyncPageSchema } from "./queue-contract";
+import { queueChangeSchema } from "./queue-contract";
+import { timelineChangeSchema } from "./timeline-contract";
 
-const changed = Events.synced({
-  name: "v1.QueueChanged",
-  schema: Schema.Struct({
-    sequence: Schema.Int,
-    sessionId: Schema.String,
-    change: Schema.Json,
-  }),
+const eventArgs = Schema.Struct({
+  sequence: Schema.Int,
+  sessionId: Schema.String,
+  change: Schema.Json,
+});
+const changed = Events.synced({ name: "v1.QueueChanged", schema: eventArgs });
+const timelineChanged = Events.synced({
+  name: "v1.TimelineChanged",
+  schema: eventArgs,
 });
 const sqlite = State.SQLite;
 export const entries = sqlite.table({
@@ -29,17 +32,106 @@ export const sessions = sqlite.table({
     sequence: sqlite.integer(),
   },
 });
-const events = { changed };
+export const timelineItems = sqlite.table({
+  name: "timeline_items",
+  columns: {
+    key: sqlite.text({ primaryKey: true }),
+    sessionId: sqlite.text(),
+    position: sqlite.integer(),
+    message: sqlite.text(),
+  },
+  indexes: [{ name: "timeline_order", columns: ["sessionId", "position"] }],
+});
+export const timelineQuestions = sqlite.table({
+  name: "timeline_questions",
+  columns: {
+    key: sqlite.text({ primaryKey: true }),
+    sessionId: sqlite.text(),
+    question: sqlite.text(),
+  },
+  indexes: [{ name: "timeline_questions_session", columns: ["sessionId"] }],
+});
+export const timelines = sqlite.table({
+  name: "timelines",
+  columns: {
+    sessionId: sqlite.text({ primaryKey: true }),
+    threadId: sqlite.text({ nullable: true }),
+    status: sqlite.text(),
+    sequence: sqlite.integer(),
+  },
+});
+export const progress = sqlite.table({
+  name: "sync_progress",
+  columns: {
+    id: sqlite.integer({ primaryKey: true }),
+    sequence: sqlite.integer(),
+  },
+});
+const advance = (sequence: number) =>
+  progress.insert({ id: 1, sequence }).onConflict("id", "replace");
+const events = { changed, timelineChanged };
 export const queueSchema = makeSchema({
   events,
   state: sqlite.makeState({
-    tables: { entries, sessions },
+    tables: {
+      entries,
+      sessions,
+      timelineItems,
+      timelineQuestions,
+      timelines,
+      progress,
+    },
     materializers: sqlite.materializers(events, {
-      "v1.QueueChanged": ({ sequence, sessionId, change }) => {
-        const { paused, canContinue, upsert, remove } =
-          queueSyncPageSchema.shape.events.element.shape.change.parse(change);
+      "v1.TimelineChanged": ({ sequence, sessionId, change }) => {
+        const { timeline } = timelineChangeSchema.parse(change);
+        if (!timeline)
+          return [
+            timelineItems.delete().where({ sessionId }),
+            timelineQuestions.delete().where({ sessionId }),
+            timelines.delete().where({ sessionId }),
+            advance(sequence),
+          ];
         const key = (id: string) => JSON.stringify([sessionId, id]);
         return [
+          ...timeline.remove.map((id) =>
+            timelineItems.delete().where({ key: key(id) }),
+          ),
+          ...timeline.upsert.map(({ position, item }) =>
+            timelineItems
+              .insert({
+                key: key(item.id),
+                sessionId,
+                position,
+                message: JSON.stringify(item),
+              })
+              .onConflict("key", "replace"),
+          ),
+          ...(timeline.questions ?? []).map((q) =>
+            timelineQuestions
+              .insert({
+                key: key(q.id),
+                sessionId,
+                question: JSON.stringify(q),
+              })
+              .onConflict("key", "replace"),
+          ),
+          timelines
+            .insert({
+              sessionId,
+              threadId: timeline.threadId,
+              status: timeline.status,
+              sequence,
+            })
+            .onConflict("sessionId", "replace"),
+          advance(sequence),
+        ];
+      },
+      "v1.QueueChanged": ({ sequence, sessionId, change }) => {
+        const { paused, canContinue, upsert, remove } =
+          queueChangeSchema.parse(change);
+        const key = (id: string) => JSON.stringify([sessionId, id]);
+        return [
+          advance(sequence),
           sessions
             .insert({ sessionId, paused, canContinue, sequence })
             .onConflict("sessionId", "replace"),

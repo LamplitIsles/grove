@@ -54,7 +54,7 @@ test("pending lookup preserves identity and accepted results are monotonic", asy
           records.set(key, value);
         }, removeItem: key => records.delete(key)
       }, {ownKeys:()=>[...records.keys()],getOwnPropertyDescriptor:()=>({enumerable:true,configurable:true})})});
-      const {addOutgoing, acceptReceipt, observeOutgoing, observeNativeMessages, outgoing, receiptAlreadyAccepted, withOutgoing, submissionResult, deleteRejectedOutgoing, forgetLegacyPending, setOutgoingImages} = await import("./outgoing.mjs");
+      const {addOutgoing, acceptReceipt, observeOutgoing, observeNativeMessages, outgoing, receiptAlreadyAccepted, withOutgoing, submissionResult, deleteRejectedOutgoing, forgetLegacyPending} = await import("./outgoing.mjs");
       assert.deepEqual(outgoing.entries.map(o=>[o.id,o.status]),[["held","pending"],["unknown","pending"],["confirmed","accepted"],["refused","rejected"]]);
       assert.equal(JSON.stringify(outgoing.entries[0].images),JSON.stringify(images));
       assert.equal(JSON.stringify(outgoing.entries[0].answers),JSON.stringify([{questionId:"original",answer:"kept answer"}]));
@@ -123,7 +123,7 @@ test("pending lookup preserves identity and accepted results are monotonic", asy
       for (const source of ["user", "question"]) {
         const id = "server-" + source;
         const delivery = {id,status:"sent",source,text:"server content",at:123,questionIds:source === "question" ? ["q"] : [],...(source === "question" ? {answers:[{questionId:"q",answer:"confirmed answer"}]} : {})};
-        observeOutgoing({id:"peer:orc",messages:[{id,role:"user",text:delivery.text,at:123}],deliveries:[delivery]});
+        observeOutgoing({id:"peer:orc",messages:[],deliveries:[delivery]});
         assert.equal(receiptAlreadyAccepted("peer:orc",id),true);
         assert.equal(outgoing.entries.length,0);
         acceptReceipt("peer:orc",null);
@@ -139,18 +139,21 @@ test("pending lookup preserves identity and accepted results are monotonic", asy
         }
       }
       // A matching observed user message is confirmation even beside a stale delivery.
-      observeOutgoing({id:"peer:orc",messages:[{id:"seen-user",role:"user"}],deliveries:[{id:"seen-user",status:"uncertain",source:"user"}]});
+      addOutgoing("peer:orc","seen","seen-user");
+      observeOutgoing({id:"peer:orc",messages:[],deliveries:[{id:"seen-user",status:"uncertain",source:"user"}]});
+      observeNativeMessages("peer:orc",[{id:"native-seen",clientId:"seen-user",role:"user"}]);
       assert.equal(receiptAlreadyAccepted("peer:orc","seen-user"),true);
       // Saved sent is authoritative without a local journal or visible message.
       observeOutgoing({id:"peer:orc",messages:[],deliveries:[{id:"sent-only",status:"sent",source:"user"}]});
       assert.equal(receiptAlreadyAccepted("peer:orc","sent-only"),true);
-      observeOutgoing({id:"peer:orc",messages:[{id:"assistant",role:"assistant"},{id:"history",role:"user"}],deliveries:[{id:"assistant",status:"sending",source:"user"}]});
+      observeOutgoing({id:"peer:orc",messages:[],deliveries:[{id:"assistant",status:"sending",source:"user"}]});
+      observeNativeMessages("peer:orc",[{id:"assistant",role:"assistant"},{id:"history",role:"user"}]);
       assert.equal(receiptAlreadyAccepted("peer:orc","assistant"),false);
       assert.equal(receiptAlreadyAccepted("peer:orc","history"),false);
       assert.equal(receiptAlreadyAccepted("other:orc","server-user"),false);
       addOutgoing("peer:orc", "draft", "op");
       assert.throws(()=>addOutgoing("peer:orc","changed","op"),/bound/);
-      observeOutgoing({id:'peer:orc',messages:[{id:'op',clientId:'op',role:'user',provisional:true}],deliveries:[]});
+      observeNativeMessages('peer:orc',[{id:'op',clientId:'op',role:'user',provisional:true}]);
       assert.equal(receiptAlreadyAccepted('peer:orc','op'),false);
       assert.equal(records.has(prefix+'op'),true);
       acceptReceipt("peer:orc", null);
@@ -189,26 +192,27 @@ test("pending lookup preserves identity and accepted results are monotonic", asy
       addOutgoing('peer:orc','second','second');
       observeOutgoing({id:'peer:orc',messages:[],deliveries:[{id:'second',status:'sent'}]});
       assert.equal(outgoing.entries.length, 1);
-      observeOutgoing({id:'peer:orc',messages:[{id:'native-second',clientId:'second',role:'user'}],deliveries:[]});
+      observeNativeMessages('peer:orc',[{id:'native-second',clientId:'second',role:'user'}]);
       assert.equal(outgoing.entries.length, 0);
       const mutableImages = structuredClone(images);
-      addOutgoing("peer:orc","image","image",undefined,mutableImages,["local-image"]);
+      addOutgoing("peer:orc","image","image",undefined,{images:mutableImages});
       mutableImages[0].name = "changed outside";
       assert.equal(outgoing.entries.find(o=>o.id==="image").images[0].name,"kept.png");
-      assert.throws(()=>addOutgoing("peer:orc","image","image",undefined,[...mutableImages],["local-image"]),/bound/);
+      assert.throws(()=>addOutgoing("peer:orc","image","image",undefined,{images:[...mutableImages]}),/bound/);
       // A full device can retain the owner-confirmed result in this page without
       // pretending that a new unjournalled submission was saved successfully.
       rejectAccepted = true;
       addOutgoing('peer:orc','quota confirmation','quota-confirmed');
-      observeOutgoing({id:'peer:orc',messages:[{id:'quota-confirmed',role:'user'}],deliveries:[]});
+      observeNativeMessages('peer:orc',[{id:'quota-confirmed',role:'user'}]);
+      assert.equal(outgoing.entries.some(o=>o.id==='quota-confirmed'),true);
+      observeNativeMessages('peer:orc',[{id:'native-quota',clientId:'quota-confirmed',role:'user'}]);
       assert.equal(receiptAlreadyAccepted('peer:orc','quota-confirmed'),true);
       assert.equal(outgoing.entries.some(o=>o.id==='quota-confirmed'),false);
       assert.equal(localStorage.getItem('flickgrove/http://fixture.invalid/accepted/peer%3Aorc/quota-confirmed'),null);
-      addOutgoing('peer:orc','durable image','quota-image',undefined,undefined,['local-image']);
       rejectAll = true;
-      assert.throws(()=>setOutgoingImages('peer:orc','quota-image',images),/full/);
-      assert.equal(outgoing.entries.find(o=>o.id==='quota-image').images,undefined);
-      assert.equal(JSON.parse(records.get(prefix+'quota-image')).images,undefined);
+      assert.throws(()=>addOutgoing('peer:orc','durable image','quota-image',undefined,{images}),/full/);
+      assert.equal(outgoing.entries.some(o=>o.id==='quota-image'),false);
+      assert.equal(records.has(prefix+'quota-image'),false);
       assert.throws(()=>addOutgoing('peer:orc','must journal first','quota-new'),/full/);
       assert.equal(outgoing.entries.some(o=>o.id==='quota-new'),false);
     `,

@@ -1,10 +1,31 @@
-import { createStorePromise } from "@livestore/livestore";
+import { Deferred, Effect } from "effect";
+import { createStorePromise, makeShutdownDeferred } from "@livestore/livestore";
 import { makePersistedAdapter } from "@livestore/adapter-web";
 import QueueWorker from "./queue-worker?worker";
 import QueueSharedWorker from "@livestore/adapter-web/shared-worker?sharedworker";
-import { queueSchema, entries, sessions } from "./queue-schema";
+import {
+  queueSchema,
+  entries,
+  sessions,
+  progress,
+  timelines,
+  timelineItems,
+  timelineQuestions,
+} from "./queue-schema";
 import { queueSyncPageSchema } from "./queue-contract";
-import type { Delivery } from "./contracts";
+import type { Delivery, Message, Question } from "./contracts";
+
+export type TimelineView = {
+  sessionId: string;
+  threadId: string | null;
+  status: string;
+  messages: Message[];
+  questions: Question[];
+};
+export type TimelineReader = (
+  sessionId: string,
+  show: (view: TimelineView | null) => void,
+) => () => void;
 
 export type QueueView = {
   items: Delivery[];
@@ -77,6 +98,7 @@ export function watchQueue(
   userId: string,
   show: (view: QueueView | null) => void,
   signedOut: () => void,
+  attach: (reader: TimelineReader | undefined) => void,
 ) {
   const abort = new AbortController();
   let current: string | undefined;
@@ -84,7 +106,7 @@ export function watchQueue(
   let expires: ReturnType<typeof setTimeout>;
   let channel: BroadcastChannel | undefined;
   let unsubscribe: (() => void) | undefined;
-  let release: (() => Promise<void>) | undefined;
+  let release: (() => void) | undefined;
   let expected = 0,
     online = false;
   let render = () => {};
@@ -105,7 +127,7 @@ export function watchQueue(
     window.removeEventListener("storage", changed);
     unsubscribe?.();
     channel?.close();
-    void release?.();
+    release?.();
   }
   function end(clear: boolean) {
     if (abort.signal.aborted) return;
@@ -193,32 +215,61 @@ export function watchQueue(
       }
       render();
     };
-    const store = await createStorePromise({
-      storeId,
-      schema: queueSchema,
-      disableDevtools: true,
-      syncPayload: identity,
-      adapter: makePersistedAdapter({
-        worker: QueueWorker,
-        sharedWorker: QueueSharedWorker,
-        storage: { type: "opfs" },
+    // Reload can race OPFS handle release. The adapter can signal shutdown
+    // while its initial store promise is still pending.
+    const attempt = new AbortController();
+    release = () => attempt.abort();
+    const shutdownDeferred = Effect.runSync(makeShutdownDeferred);
+    const stopped = Effect.runPromiseExit(Deferred.await(shutdownDeferred), {
+      signal: attempt.signal,
+    }).then(() => undefined);
+    const store = await Promise.race([
+      stopped,
+      createStorePromise({
+        signal: attempt.signal,
+        shutdownDeferred,
+        storeId,
+        schema: queueSchema,
+        disableDevtools: true,
+        syncPayload: identity,
+        adapter: makePersistedAdapter({
+          worker: QueueWorker,
+          sharedWorker: QueueSharedWorker,
+          storage: { type: "opfs" },
+        }),
       }),
+    ]);
+    if (abort.signal.aborted) return;
+    if (!store) throw new Error("Replica stopped during startup");
+    attach((sessionId, display) => {
+      const header = timelines.where({ sessionId });
+      const update = () => {
+        if (abort.signal.aborted) return;
+        const meta = store.query(header)[0];
+        if (!meta) return display(null);
+        display({
+          sessionId,
+          threadId: meta.threadId,
+          status: meta.status,
+          messages: store
+            .query(
+              timelineItems.where({ sessionId }).orderBy("position", "asc"),
+            )
+            .map((row) => JSON.parse(row.message)),
+          questions: store
+            .query(timelineQuestions.where({ sessionId }))
+            .map((row) => JSON.parse(row.question)),
+        });
+      };
+      return store.subscribe(header, update);
     });
-    if (abort.signal.aborted) {
-      await store.shutdownPromise();
-      if (localStorage.getItem(retired + storeId)) void erase(storeId);
-      return;
-    }
-    release = () => store.shutdownPromise();
     render = () => {
       if (!current || abort.signal.aborted) return;
       if (!current.startsWith(instanceId + ":")) {
         show(null);
         return;
       }
-      const sequence =
-        store.query(sessions.orderBy("sequence", "desc").limit(1))[0]
-          ?.sequence ?? 0;
+      const sequence = store.query(progress.where({ id: 1 }))[0]?.sequence ?? 0;
       const meta = store.query(sessions.where({ sessionId: current }))[0];
       const rows = store.query(
         entries.where({ sessionId: current }).orderBy("position", "asc"),
@@ -232,18 +283,21 @@ export function watchQueue(
         generation,
       });
     };
-    unsubscribe = store.subscribe(
-      sessions.orderBy("sequence", "desc").limit(1),
-      render,
-    );
+    unsubscribe = store.subscribe(progress.where({ id: 1 }), render);
     render();
+    await stopped;
+    if (!abort.signal.aborted) throw new Error("Replica stopped");
   }
   async function connect() {
     try {
       await start();
     } catch {
       if (abort.signal.aborted) return;
-      console.warn("Queue synchronization unavailable");
+      console.warn("Workspace synchronization unavailable");
+      render = () => {};
+      attach(undefined);
+      unsubscribe = undefined;
+      release?.();
       channel?.close();
       setTimeout(() => {
         if (!abort.signal.aborted) void connect();

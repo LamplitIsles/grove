@@ -8,6 +8,7 @@ import {
   uniqueIndex,
   customType,
 } from "drizzle-orm/sqlite-core";
+import type { TimelineChange } from "../src/timeline-contract";
 import type { Agent, Delivery, Project, Question } from "../src/contracts";
 import type {
   RuntimeAgent,
@@ -280,7 +281,7 @@ export const deliveryQuestions = sqliteTable(
   ],
 );
 
-// One shared queue stream per workspace. Its generation identifies a fresh log
+// One shared browser stream per workspace. Its generation identifies a fresh log
 // even if the instance ID survived a database replacement.
 export const queueStream = sqliteTable("queue_stream", {
   id: integer("id").primaryKey(),
@@ -294,12 +295,15 @@ export type QueueChange = {
   remove: string[];
 };
 
+// A null timeline clears the projection while preserving the shared cursor.
+export type WorkspaceChange = QueueChange | TimelineChange;
+
 export const queueEvents = sqliteTable(
   "queue_events",
   {
     sequence: integer("sequence").primaryKey({ autoIncrement: true }),
     sessionId: text("session_id").notNull(),
-    change: json<QueueChange>("change").notNull(),
+    change: json<WorkspaceChange>("change").notNull(),
   },
   (t) => [index("queue_events_session").on(t.sessionId, t.sequence)],
 );

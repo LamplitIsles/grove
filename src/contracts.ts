@@ -129,20 +129,6 @@ export interface HistoryPage {
   sessions: HistorySession[];
   nextCursor: string | null;
 }
-export interface UserMessageAnchor {
-  operation: string;
-  summary: string;
-  images: number;
-  files: number;
-  status: Delivery["status"];
-  authorUserId?: string | null;
-}
-export interface MessageWindow {
-  messages: Message[];
-  olderCursor: string | null;
-  newerCursor: string | null;
-  target?: string;
-}
 export interface HistoryMessages {
   messages: Message[];
   nextCursor: string | null;
@@ -216,8 +202,6 @@ export interface Agent {
   treeFastBusy?: boolean;
   treeFastError?: string;
   directoryBranch?: string;
-  readingRevision?: number;
-  historyCursor?: string;
   closeRequest?: {
     reason: string;
   };

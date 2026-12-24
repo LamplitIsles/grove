@@ -1,3 +1,4 @@
+import { timelineView, untilTimeline } from "./timeline-testing";
 import { expect, test } from "bun:test";
 import {
   mkdtemp,
@@ -307,7 +308,6 @@ test("history uses indexed metadata for both archive states, reads paginated ite
     await writeFile(controlPath, JSON.stringify(controls));
     const handle = await runtime.open(agent, () => {});
     expect(handle.threadId).toBe("cli-history");
-    expect(handle.historyCursor).toBe("0");
     expect(handle.model).toBe("fixture-model");
     await handle.close();
     const owner = await runtime.historyThread("archived-history");
@@ -960,10 +960,6 @@ test("isolated app-server wire reads a multi-megabyte native page and oversized 
         })),
       }),
     );
-    const window = await app.synchronizeDetail(a.id);
-    expect(
-      new TextEncoder().encode(JSON.stringify(window.messages)).length,
-    ).toBeLessThanOrEqual(256 * 1024);
     const collected: import("../src/contracts").Message[] = [];
     let cursor: string | undefined;
     do {
@@ -979,6 +975,22 @@ test("isolated app-server wire reads a multi-megabyte native page and oversized 
     );
     expect(collected.find((m) => m.id === "wire-40")?.bodyRef).toBe("wire-40");
     expect(await app.messageBody(a.id, "wire-40")).toBe(texts[40]);
+    app.startTimeline();
+    await untilTimeline(() => timelineView(app, a.id).status === "ready");
+    const native = timelineView(app, a.id).messages.filter((m) =>
+      m.id.startsWith("wire-"),
+    );
+    expect(native.map((m) => m.text)).toEqual(texts);
+    expect(native.every((m) => !m.bodyRef)).toBe(true);
+    const events = app.store.queueEventsAfter(0, 100);
+    const large = events.find(
+      (e) =>
+        "timeline" in e.change &&
+        e.change.timeline?.upsert.some(
+          (row) => row.item.id === "wire-40" && row.item.text === texts[40],
+        ),
+    )!;
+    expect(app.store.syncPage(large.sequence - 1)).toHaveLength(1);
   } finally {
     app.dispose();
     await runtime.close();

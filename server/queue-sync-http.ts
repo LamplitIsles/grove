@@ -58,6 +58,7 @@ export async function queueSyncHttp(
     wake = resolve;
   });
   const unobserve = service.workspace.subscribe(wake);
+  const unsubscribeTimeline = service.workspace.timeline.subscribe(wake);
   const unbind = auth.onRevoke((userId, sessionId) => {
     if (
       userId === human.user.id &&
@@ -100,14 +101,13 @@ export async function queueSyncHttp(
         },
         401,
       );
-    let events = store.queueEventsAfter(after, 101);
-    if (!events.length && wait === "1" && !request.signal.aborted) {
+    service.workspace.startTimeline();
+    if (progress.head === after && wait === "1" && !request.signal.aborted) {
       timer = setTimeout(
         wake,
         Math.min(20_000, Math.max(0, human.expiresAt - Date.now())),
       );
       await pending;
-      events = store.queueEventsAfter(after, 101);
     }
     if (request.signal.aborted) return respond({ error: "cancelled" }, 408);
     const session = await active();
@@ -115,26 +115,38 @@ export async function queueSyncHttp(
     const latest = store.queueProgress();
     if (latest.generation !== progress.generation)
       return respond({ error: "identity_mismatch" }, 409);
+    // Re-read after the final auth await so a concurrent close cannot leak a retired payload.
+    const events = store.syncPage(after);
     const page: QueueSyncPage = {
       instanceId,
       userId: session.user.id,
       generation: latest.generation,
       expiresAt: session.expiresAt,
       head: latest.head,
-      events: events.slice(0, 100).map(({ sequence, sessionId, change }) => ({
+      events: events.map(({ sequence, sessionId, change }) => ({
         sequence,
         sessionId: qualify(instanceId, sessionId),
-        change,
+        change:
+          "timeline" in change && change.timeline
+            ? {
+                timeline: {
+                  ...change.timeline,
+                  upsert: change.timeline.upsert.map((row) => ({
+                    ...row,
+                    item: service.qualifyMessage(row.item),
+                  })),
+                },
+              }
+            : change,
       })),
-      hasMore:
-        (events[Math.min(events.length, 100) - 1]?.sequence ?? after) <
-        latest.head,
+      hasMore: (events.at(-1)?.sequence ?? after) < latest.head,
     };
     return respond(page);
   } finally {
     if (timer) clearTimeout(timer);
     request.signal.removeEventListener("abort", abort);
     unbind();
+    unsubscribeTimeline();
     unobserve();
   }
 }

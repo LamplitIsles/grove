@@ -366,8 +366,6 @@ const agent = z.object({
   workingSince: z.number().optional(),
   lastActivityAt: z.number().optional(),
   error: z.string().optional(),
-  readingRevision: z.number().optional(),
-  historyCursor: z.string().optional(),
   closeRequest: z.object({ reason: z.string() }).optional(),
   stop: z
     .object({
@@ -422,25 +420,23 @@ export const followUpInspectionSchema = z.object({
   delivery: deliverySchema,
 });
 export type FollowUpInspection = z.infer<typeof followUpInspectionSchema>;
+export const messageSchema = z.object({
+  id,
+  kind: z.enum(["progress", "result"]).optional(),
+  questionItemId: id.optional(),
+  author: human.optional(),
+  provisional: z.boolean().optional(),
+  clientId: id.optional(),
+  bodyRef: z.string().optional(),
+  delivery: deliverySchema.optional(),
+  images: z.array(imageSchema).optional(),
+  files: z.array(fileSchema).optional(),
+  role: z.enum(["user", "assistant"]),
+  text: z.string(),
+  at: z.number(),
+  turnId: id.optional(),
+});
 export const detailSchema = agent.extend({
-  messages: z.array(
-    z.object({
-      id,
-      kind: z.enum(["progress", "result"]).optional(),
-      questionItemId: id.optional(),
-      author: human.optional(),
-      provisional: z.boolean().optional(),
-      clientId: id.optional(),
-      bodyRef: z.string().optional(),
-      delivery: deliverySchema.optional(),
-      images: z.array(imageSchema).optional(),
-      files: z.array(fileSchema).optional(),
-      role: z.enum(["user", "assistant"]),
-      text: z.string(),
-      at: z.number(),
-      turnId: id.optional(),
-    }),
-  ),
   deliveries: z.array(deliverySchema),
 });
 export const snapshotSchema = z.object({
@@ -463,7 +459,13 @@ export const snapshotSchema = z.object({
 });
 export const viewSchema = z.object({
   snapshot: snapshotSchema,
-  details: z.record(z.string(), detailSchema),
+  details: z.record(
+    z.string(),
+    detailSchema.transform((detail) => ({
+      ...detail,
+      messages: [] as Detail["messages"],
+    })),
+  ),
   users: z.array(human).optional(),
 });
 export function jsonValue<T>(value: T): JsonRepresentation<T> {

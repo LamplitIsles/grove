@@ -204,20 +204,11 @@ for (const width of [1440, 390]) {
       Math.abs(Date.parse(confirmedTime!) - Date.parse(pendingTime!)),
     ).toBeLessThan(60000);
     await expect(pending.locator("time")).toHaveText(/^\d{2}:\d{2}$/);
-    const read = page.waitForResponse(
-      (response) =>
-        response.url().includes("/api/read/messages?") && response.ok(),
-    );
     await page.reload();
-    const history = await (await read).json();
-    const recorded = history.messages.find(
-      (message: { clientId?: string }) => message.clientId === pendingId,
-    );
-    expect(recorded?.at).toBeTruthy();
     await expect(pending).toHaveCount(1);
     await expect(pending.locator("time")).toHaveAttribute(
       "datetime",
-      new Date(recorded.at).toISOString(),
+      confirmedTime!,
     );
     await page.screenshot({
       path: testInfo.outputPath(`${width}-confirmed.png`),

@@ -242,24 +242,8 @@ for (const kind of ["message", "answer"] as const) {
     await request.post(origin + "/fixture/change", {
       data: { laterSubmissions: 105 },
     });
-    let observedNative = false;
-    page.on("response", async (response) => {
-      if (
-        !/\/api\/read\/(?:messages|window)\?/.test(response.url()) ||
-        !response.ok()
-      )
-        return;
-      const body = await response.json().catch(() => null);
-      if (
-        body?.messages?.some(
-          (message: { clientId?: string; provisional?: boolean }) =>
-            message.clientId === operation && !message.provisional,
-        )
-      )
-        observedNative = true;
-    });
     await request.post(origin + "/fixture/change", { data: { outage: false } });
-    await expect.poll(() => observedNative, { timeout: 20000 }).toBe(true);
+
     await expect
       .poll(() =>
         page.evaluate(
@@ -336,19 +320,16 @@ test("a failed old-history read keeps an accepted journal until native evidence 
   await request.post(origin + "/fixture/change", {
     data: { laterSubmissions: 105 },
   });
-  let failedReads = 0;
-  await page.route("**/api/read/messages?*", async (route) => {
-    if (new URL(route.request().url()).searchParams.has("cursor")) {
-      failedReads++;
-      await route.fulfill({
-        status: 503,
-        contentType: "application/json",
-        body: '{"error":"Synthetic history outage"}',
-      });
-    } else await route.continue();
-  });
+  await request.post(origin + "/fixture/change", { data: { failOlder: true } });
   await page.reload();
-  await expect.poll(() => failedReads, { timeout: 15000 }).toBeGreaterThan(0);
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(origin + "/fixture/info")).json())
+          .failedReads,
+      { timeout: 15000 },
+    )
+    .toBeGreaterThan(0);
   expect(
     await page.evaluate(
       (id) =>
@@ -365,19 +346,26 @@ test("a failed old-history read keeps an accepted journal until native evidence 
       (input: { clientId?: string }) => input.clientId === operation,
     ),
   ).toHaveLength(1);
-  await page.unroute("**/api/read/messages?*");
+  await request.post(origin + "/fixture/change", {
+    data: { failOlder: false },
+  });
   await request.post(origin + "/fixture/change", {
     data: { nativeInput: "release" },
   });
+  // A failed native page retries after 15 seconds.
   await expect
-    .poll(() =>
-      page.evaluate(
-        (id) =>
-          Object.keys(localStorage)
-            .filter((key) => key.includes("/outgoing/"))
-            .some((key) => JSON.parse(localStorage.getItem(key)!).id === id),
-        operation,
-      ),
+    .poll(
+      () =>
+        page.evaluate(
+          (id) =>
+            Object.keys(localStorage).some(
+              (k) =>
+                k.includes("/outgoing/") &&
+                JSON.parse(localStorage.getItem(k)!).id === id,
+            ),
+          operation,
+        ),
+      { timeout: 25000 },
     )
     .toBe(false);
 });
@@ -427,6 +415,7 @@ test("a transient old-history failure is retried without a new native event", as
   );
   await request.post(origin + "/fixture/change", { data: { outage: true } });
   await expect(page.locator(".host-outage")).toBeVisible();
+  await request.post(origin + "/fixture/change", { data: { failOlder: true } });
   // Populate native history without publishing this input to the browser.
   await request.post(origin + "/fixture/change", {
     data: { nativeInput: "history-only" },
@@ -452,46 +441,15 @@ test("a transient old-history failure is retried without a new native event", as
       operation,
     ),
   ).toBe(true);
-  let failedReads = 0,
-    firstFailureAt = 0,
-    firstRecoveryAt = 0,
-    allowReads = false,
-    observedNative = false;
-  await page.route("**/api/read/messages?*", async (route) => {
-    if (
-      !allowReads &&
-      new URL(route.request().url()).searchParams.has("cursor")
-    ) {
-      failedReads++;
-      firstFailureAt ||= Date.now();
-      await route.fulfill({
-        status: 503,
-        contentType: "application/json",
-        body: '{"error":"Synthetic history outage"}',
-      });
-    } else {
-      if (
-        allowReads &&
-        new URL(route.request().url()).searchParams.has("cursor")
-      )
-        firstRecoveryAt ||= Date.now();
-      await route.continue();
-    }
-  });
-  page.on("response", async (response) => {
-    if (!response.url().includes("/api/read/messages?") || !response.ok())
-      return;
-    const body = await response.json().catch(() => null);
-    if (
-      body?.messages?.some(
-        (message: { clientId?: string; provisional?: boolean }) =>
-          message.clientId === operation && !message.provisional,
-      )
-    )
-      observedNative = true;
-  });
   await request.post(origin + "/fixture/change", { data: { outage: false } });
-  await expect.poll(() => failedReads, { timeout: 15000 }).toBeGreaterThan(0);
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(origin + "/fixture/info")).json())
+          .failedReads,
+      { timeout: 15000 },
+    )
+    .toBeGreaterThan(0);
   expect(
     await page.evaluate(
       (id) =>
@@ -502,18 +460,22 @@ test("a transient old-history failure is retried without a new native event", as
       operation,
     ),
   ).toBe("sent");
-  allowReads = true;
-  await expect.poll(() => observedNative, { timeout: 15000 }).toBe(true);
-  expect(firstRecoveryAt - firstFailureAt).toBeGreaterThanOrEqual(1500);
+  await request.post(origin + "/fixture/change", {
+    data: { failOlder: false },
+  });
   await expect
-    .poll(() =>
-      page.evaluate(
-        (id) =>
-          Object.keys(localStorage)
-            .filter((key) => key.includes("/outgoing/"))
-            .some((key) => JSON.parse(localStorage.getItem(key)!).id === id),
-        operation,
-      ),
+    .poll(
+      () =>
+        page.evaluate(
+          (id) =>
+            Object.keys(localStorage).some(
+              (k) =>
+                k.includes("/outgoing/") &&
+                JSON.parse(localStorage.getItem(k)!).id === id,
+            ),
+          operation,
+        ),
+      { timeout: 25000 },
     )
     .toBe(false);
   expect(
@@ -566,12 +528,10 @@ test("a no-match history scan retries when native history later appears silently
         .find((entry) => entry.text.includes(value)).id,
     answer,
   );
-  let reads = 0;
-  page.on("response", (response) => {
-    if (response.url().includes("/api/read/messages?") && response.ok())
-      reads++;
-  });
-  await expect.poll(() => reads, { timeout: 12000 }).toBeGreaterThan(0);
+  const reads = async () =>
+    (await (await request.get(origin + "/fixture/info")).json()).orcReads;
+  const initial = await reads();
+  await expect.poll(reads, { timeout: 12000 }).toBeGreaterThan(initial);
   expect(
     await page.evaluate(
       (id) =>
@@ -645,17 +605,10 @@ test("history retry stops on session switch and resumes on return", async ({
         .find((entry) => entry.text.includes(value)).id,
     answer,
   );
-  const agent = await page.evaluate(() => history.state.grove.details.at(-1));
-  let reads = 0;
-  page.on("request", (req) => {
-    const url = new URL(req.url());
-    if (
-      url.pathname === "/api/read/messages" &&
-      url.searchParams.get("agent") === agent
-    )
-      reads++;
-  });
-  await expect.poll(() => reads, { timeout: 12000 }).toBeGreaterThan(0);
+  const reads = async () =>
+    (await (await request.get(origin + "/fixture/info")).json()).orcReads;
+  const initial = await reads();
+  await expect.poll(reads, { timeout: 12000 }).toBeGreaterThan(initial);
   await page
     .getByRole("button", { name: "Open Reader performance Orc" })
     .click();
@@ -663,9 +616,9 @@ test("history retry stops on session switch and resumes on return", async ({
     "Reader performance",
   );
   await page.waitForTimeout(200);
-  const stoppedAt = reads;
+  const stoppedAt = await reads();
   await page.waitForTimeout(3200);
-  expect(reads).toBe(stoppedAt);
+  expect(await reads()).toBe(stoppedAt);
   await request.post(origin + "/fixture/change", {
     data: { nativeInput: "history-only" },
   });

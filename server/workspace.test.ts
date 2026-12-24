@@ -1863,28 +1863,6 @@ test("byte eviction retains completion identity without caching message bodies",
   expect(app.detail(a.id).messages.at(-1)?.id).toBe("item-13");
 });
 
-test("synchronized native history identities survive later window clipping", async () => {
-  const { app, runtime, a, turnId, complete } = await replayFixture(
-    undefined,
-    1,
-  );
-  runtime.historyItems.get(a.threadId!)!.push({
-    id: "item-1",
-    role: "assistant",
-    turnId,
-    text: "Read from native",
-    at: Date.now(),
-  });
-  await app.synchronizeDetail(a.id);
-  expect(app.detail(a.id).messages.some((m) => m.id === "item-1")).toBe(true);
-  const page = await app.agentHistory(a.id);
-  expect(page.messages.some((m) => m.id === "item-1")).toBe(true);
-  for (let i = 2; i < 122; i++) complete(i);
-  const before = app.detail(a.id).messages;
-  complete(1);
-  expect(app.detail(a.id).messages).toEqual(before);
-});
-
 test("an evicted async question replay keeps records without moving the reading end", async () => {
   const { app, runtime, a, turnId, complete } = await replayFixture();
   const question = {

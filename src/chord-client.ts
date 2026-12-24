@@ -172,7 +172,19 @@ export async function openGrove(
             );
           },
         );
-        if (result.ok) return result.value as T;
+        if (result.ok) {
+          const value = result.value;
+          // Commands share the local detail shape with the view subscription.
+          // The selected LiveStore timeline supplies its message rows.
+          if (
+            value &&
+            typeof value === "object" &&
+            "role" in value &&
+            "deliveries" in value
+          )
+            return { ...value, messages: [] } as T;
+          return value as T;
+        }
         if (result.outcome === "rejected")
           throw new RequestRejected(result.error);
         throw new Error(result.error);

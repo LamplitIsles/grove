@@ -188,9 +188,8 @@ test("native confirmed per-session settings serialize with start/steer, persist 
         (r) => r.method === "thread/start" && !r.params.ephemeral,
       ),
     ).toHaveLength(3);
-    await app.synchronizeDetail(a.id);
     expect(
-      app.detail(a.id).messages.filter((m) => m.role === "user"),
+      (await app.agentHistory(a.id)).messages.filter((m) => m.role === "user"),
     ).toHaveLength(3);
   } finally {
     app.dispose();

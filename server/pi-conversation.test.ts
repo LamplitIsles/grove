@@ -1,3 +1,4 @@
+import { timelineView, untilTimeline } from "./timeline-testing";
 import { test, expect, spyOn } from "bun:test";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -274,18 +275,12 @@ test("native Pi tool turns do not create timestamp-only assistant rows in live o
         }).historyMessages(handle.threadId)
       ).messages.find((m) => m.text === "Meaningful assistant text")?.kind,
     ).toBe("result");
-    const window = await new PiRuntime({
+    const page = await new PiRuntime({
       agentDir,
       tool: async () => ({}),
-    }).messageWindow(handle.threadId, {
-      cursor: String(submission.entry),
-      direction: "newer",
-    });
-    expect(
-      window.messages.find((m) => m.text === "Meaningful assistant text")?.kind,
-    ).toBe("result");
+    }).historyMessages(handle.threadId);
     if (!process.env.GROVE_NO_TOOL) {
-      const rows = window.messages.filter((m) => m.role === "assistant");
+      const rows = page.messages.filter((m) => m.role === "assistant");
       expect(rows.map((m) => m.kind)).toEqual(["progress", "result"]);
       expect(
         projectConversation(rows.slice(0, 1)).map((row) => row.type),
@@ -431,6 +426,8 @@ test("native Pi tool turns do not create timestamp-only assistant rows in live o
     store.flush();
     store.close();
     const runtime = new FakeRuntime();
+    const reader = new PiRuntime({ agentDir, tool: async () => ({}) });
+    runtime.historyMessages = reader.historyMessages.bind(reader);
     let recoveryHandle: Awaited<ReturnType<typeof openPiSession>> | undefined;
     runtime.open = async (saved, notify) => {
       recoveryHandle = await openPiSession(saved, notify, {
@@ -457,6 +454,15 @@ test("native Pi tool turns do not create timestamp-only assistant rows in live o
       expect(workspace.detail(agent.id).turnId).toBeUndefined();
       expect(workspace.detail(agent.id).lastActivityAt).toBe(
         finalTask!.endedAt,
+      );
+      workspace.startTimeline();
+      await untilTimeline(
+        () => timelineView(workspace, agent.id).status === "ready",
+      );
+      const timeline = timelineView(workspace, agent.id);
+      const native = await reader.historyMessages(handle.threadId);
+      expect(timeline.messages.map((m) => [m.id, m.text, m.kind])).toEqual(
+        native.messages.map((m) => [m.id, m.text, m.kind]),
       );
       expect(requests).toBe(process.env.GROVE_NO_TOOL ? 1 : 2);
     } finally {

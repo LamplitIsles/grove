@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { readMigrationFiles } from "drizzle-orm/migrator";
-import { and, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
 import type { Question } from "../src/contracts";
 import type { RuntimeAgent, RuntimeDelivery as Delivery } from "./runtime";
@@ -211,32 +211,6 @@ export class WorkspaceStore {
   >();
   private tracked = new WeakSet<RuntimeAgent>();
   private positions = new WeakMap<object, number>();
-  userMessageOutline(
-    id: string,
-  ): import("../src/contracts").UserMessageAnchor[] {
-    return this.db
-      .select({
-        operation: s.deliveries.operationId,
-        summary: sql<string>`substr(${s.deliveries.text}, 1, 240)`,
-        images: sql<number>`coalesce(json_array_length(${s.deliveries.images}), 0)`,
-        files: sql<number>`coalesce(json_array_length(${s.deliveries.files}), 0)`,
-        status: s.deliveries.status,
-        authorUserId: s.deliveries.authorUserId,
-      })
-      .from(s.deliveries)
-      .where(
-        and(
-          eq(s.deliveries.sessionId, id),
-          eq(s.deliveries.source, "user"),
-          or(
-            ne(s.deliveries.mode, "follow_up"),
-            eq(s.deliveries.status, "sent"),
-          ),
-        ),
-      )
-      .orderBy(s.deliveries.position)
-      .all();
-  }
   constructor(path: string) {
     this.sqlite = new Database(path);
     this.db = drizzle(this.sqlite);
@@ -505,6 +479,14 @@ export class WorkspaceStore {
     if (position === undefined) throw new Error("Queue position unavailable");
     return position;
   }
+  timelineChanges() {
+    return {
+      sessions: [...this.sessions.values()],
+      deliveries: [...this.deliveries.values()],
+      questions: [...this.questions.values()],
+      windows: new Set(this.windows),
+    };
+  }
   queueDirtySessions() {
     return new Set([
       ...this.sessions.keys(),
@@ -527,11 +509,41 @@ export class WorkspaceStore {
         .get()!.value,
     };
   }
-  queueEventsAfter(after: number, limit: number) {
+  // Inspect sizes before decoding the JSON. A single large event must still
+  // advance the reader, but never combine it with another large payload.
+  syncPage(after: number, sessionId?: string) {
+    const where = and(
+      gt(s.queueEvents.sequence, after),
+      sessionId ? eq(s.queueEvents.sessionId, sessionId) : undefined,
+    );
+    const sizes = this.db
+      .select({
+        bytes: sql<number>`length(cast(${s.queueEvents.change} as blob))`,
+      })
+      .from(s.queueEvents)
+      .where(where)
+      .orderBy(s.queueEvents.sequence)
+      .limit(100)
+      .all();
+    let total = 0,
+      count = 0;
+    for (const { bytes } of sizes) {
+      total += bytes;
+      if (count && total > 1024 * 1024) break;
+      count++;
+    }
+    return this.queueEventsAfter(after, count, sessionId);
+  }
+  queueEventsAfter(after: number, limit: number, sessionId?: string) {
     return this.db
       .select()
       .from(s.queueEvents)
-      .where(gt(s.queueEvents.sequence, after))
+      .where(
+        and(
+          gt(s.queueEvents.sequence, after),
+          sessionId ? eq(s.queueEvents.sessionId, sessionId) : undefined,
+        ),
+      )
       .orderBy(s.queueEvents.sequence)
       .limit(limit)
       .all();
@@ -540,25 +552,17 @@ export class WorkspaceStore {
     for (const sessionId of sessionIds) {
       let after = 0;
       for (;;) {
-        const rows = this.db
-          .select()
-          .from(s.queueEvents)
-          .where(
-            and(
-              eq(s.queueEvents.sessionId, sessionId),
-              gt(s.queueEvents.sequence, after),
-            ),
-          )
-          .orderBy(s.queueEvents.sequence)
-          .limit(500)
-          .all();
+        const rows = this.syncPage(after, sessionId);
+        if (!rows.length) break;
         yield* rows;
-        if (rows.length < 500) break;
         after = rows.at(-1)!.sequence;
       }
     }
   }
-  flush(queueChanges: { sessionId: string; change: s.QueueChange }[] = []) {
+  flush(
+    queueChanges: { sessionId: string; change: s.QueueChange }[] = [],
+    resets: string[] = [],
+  ) {
     if (
       !this.sessions.size &&
       !this.configs.size &&
@@ -566,10 +570,25 @@ export class WorkspaceStore {
       !this.questions.size &&
       !this.deleted.size &&
       !this.fences.size &&
-      !queueChanges.length
+      !queueChanges.length &&
+      !resets.length
     )
       return;
     this.db.transaction((tx) => {
+      for (const sessionId of resets) {
+        // Keep every issued sequence valid while removing all retired bodies.
+        const change = { timeline: null };
+        tx.update(s.queueEvents)
+          .set({ change })
+          .where(
+            and(
+              eq(s.queueEvents.sessionId, sessionId),
+              sql`json_type(${s.queueEvents.change}, '$.timeline') = 'object'`,
+            ),
+          )
+          .run();
+        tx.insert(s.queueEvents).values({ sessionId, change }).run();
+      }
       if (queueChanges.length)
         tx.insert(s.queueEvents).values(queueChanges).run();
       for (const a of this.sessions.values()) {

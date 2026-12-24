@@ -1363,9 +1363,8 @@ test("authenticated connections receive the registered user list after registrat
     });
     await waitFor(
       () =>
-        first.view?.details[id]?.messages.some(
-          (m) => m.clientId === profileOp,
-        ) === true,
+        first.view?.details[id]?.deliveries.some((m) => m.id === profileOp) ===
+        true,
     );
     for (const body of [
       { name: "  ", color: selectedColor },
@@ -1411,8 +1410,8 @@ test("authenticated connections receive the registered user list after registrat
         const detail = c.view?.details[id];
         return (
           c.users?.find((u) => u.id === user.id)?.name === "Alicia" &&
-          detail?.messages.find((m) => m.clientId === profileOp)?.author
-            ?.name === "Alicia" &&
+          detail?.deliveries.find((m) => m.id === profileOp)?.author?.name ===
+            "Alicia" &&
           c.view?.snapshot.agents
             .find((a) => a.id === id)
             ?.participants?.some(
@@ -1424,10 +1423,6 @@ test("authenticated connections receive the registered user list after registrat
         );
       }),
     );
-    expect(
-      first.view?.details[id]?.messages.find((m) => m.clientId === profileOp)
-        ?.author,
-    ).toEqual(user);
     expect(
       first.view?.details[id]?.deliveries.find((d) => d.id === profileOp)
         ?.author,
@@ -1473,10 +1468,10 @@ test("authenticated connections receive the registered user list after registrat
         restarted.store.participants(orc.id).find((p) => p.user.id === user.id)
           ?.user,
       ).toEqual(user);
-      await restarted.synchronizeDetail(orc.id);
       expect(
-        restarted.detail(orc.id).messages.find((m) => m.clientId === profileOp)
-          ?.author,
+        (await restarted.agentHistory(orc.id)).messages.find(
+          (m) => m.clientId === profileOp,
+        )?.author,
       ).toEqual(user);
     } finally {
       restartedAuth.close();

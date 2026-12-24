@@ -168,12 +168,6 @@ test("restored Grove history includes external turns once and hides confirmed Wo
   await expect(
     page.getByText("CLI continuation 30", { exact: true }),
   ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Load earlier messages", exact: true })
-    .click();
-  await expect(
-    page.getByRole("status").filter({ hasText: "Loading history" }),
-  ).toBeHidden();
   const transcript = page.locator(".conversation");
   await transcript.hover();
   await page.mouse.wheel(0, -10000);

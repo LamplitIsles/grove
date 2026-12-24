@@ -1,4 +1,4 @@
-import { MessageNavigation } from "./message-navigation";
+import { Timeline, nativeImageRefs } from "./timeline";
 import { log } from "./log";
 import { memberDelivery } from "./browser-presentation";
 import { codexMessageKind } from "./message-kind";
@@ -12,7 +12,7 @@ import {
   deliveryMetadata,
   type HistoryReadBudget,
 } from "./conversation-reading";
-import { ImageStore } from "./images";
+import { ImageStore, prepareNativeMedia } from "./images";
 import { AttachmentStore, attachmentManifestSchema } from "./attachments";
 import {
   DirectoryBranches,
@@ -408,7 +408,11 @@ export class Workspace {
   readonly images: ImageStore;
   readonly attachments: AttachmentStore;
   readonly store: WorkspaceStore;
-  private readonly messageNavigation = new MessageNavigation();
+  readonly timeline: Timeline;
+  startTimeline() {
+    if (!this.disposed && !this.writeFailure)
+      this.timeline.start(this.state.agents);
+  }
   private readonly state: State;
   private readonly handles = new Map<string, RuntimeHandle>();
   private readonly subscribers = new Set<() => void>();
@@ -762,9 +766,30 @@ export class Workspace {
       agents: this.store.openAgents().map((a) => this.store.track(a)),
       revision: 0,
     };
+    this.timeline = new Timeline(
+      this.store,
+      options.runtime,
+      (a, id) => this.liveMessageBody(a.id, id),
+      (a, messages) => {
+        let confirmed = false;
+        for (const m of messages) {
+          if (m.role !== "user" || !m.clientId || m.provisional) continue;
+          const d = a.deliveries.find((d) => d.id === m.clientId);
+          if (d && (d.status === "uncertain" || d.status === "sending")) {
+            this.confirmNative(a, d.id, m.turnId);
+            confirmed = true;
+          }
+        }
+        if (confirmed) this.save();
+      },
+    );
     for (const event of this.store.queueEventsFor(
-      this.state.agents.filter((a) => a.role === "orc").map((a) => a.id),
+      this.state.agents.map((a) => a.id),
     )) {
+      if ("timeline" in event.change) {
+        this.timeline.replay(event.sessionId, event.change.timeline);
+        continue;
+      }
       const current = this.queueProjection.get(event.sessionId) ?? {
         paused: false,
         canContinue: false,
@@ -904,6 +929,7 @@ export class Workspace {
       this.rememberLiveBodies(a, window);
       a.messages = window;
     }
+    const timelineChanges = this.store.timelineChanges();
     this.store.windows.clear();
     const queueChanges: {
       sessionId: string;
@@ -969,14 +995,20 @@ export class Workspace {
           projection,
         });
     }
+    const resets = this.timeline.resets(
+      this.state.revision === 0 ? this.state.agents : timelineChanges.sessions,
+    );
     try {
       this.store.flush(
         queueChanges.map(({ sessionId, change }) => ({ sessionId, change })),
+        resets,
       );
     } catch (error) {
       this.writeFailure = error;
+      this.timeline.dispose();
       throw error;
     }
+    this.timeline.committed(timelineChanges, resets);
     for (const { sessionId, projection } of queueChanges)
       this.queueProjection.set(sessionId, structuredClone(projection));
     for (const a of this.state.agents)
@@ -1113,6 +1145,7 @@ export class Workspace {
       positions.has(m.id) ? ordered.shift()! : m,
     );
     this.save();
+    this.timeline.ordered(a, positions);
   }
   private rememberCompletedItems(a: RuntimeAgent, messages: Message[]) {
     if (!a.turnId || a.closed || this.disposed) {
@@ -1164,6 +1197,7 @@ export class Workspace {
       );
       if (existing && existing.kind !== "progress") {
         existing.kind = "progress";
+        this.store.windows.add(a);
         this.save();
         return;
       }
@@ -1608,7 +1642,10 @@ export class Workspace {
     }
     this.save();
     this.advanceChildCloses();
-    if (event.type === "completed") this.refreshCurrentExecution(a);
+    if (event.type === "completed") {
+      this.timeline.refresh(a);
+      this.refreshCurrentExecution(a);
+    }
     if (event.type === "completed" && event.status === "completed")
       this.scheduleFollowUps(a.id);
   }
@@ -1870,79 +1907,6 @@ export class Workspace {
         text: d.text.slice(0, 2000),
       })),
     };
-  }
-  async synchronizeDetail(id: string) {
-    const a = this.agent(id);
-    if (!a.threadId) return this.detail(id);
-    const arriving: Message[] = [];
-    const stop = this.subscribe(() => {
-      for (const m of a.messages)
-        if (!arriving.some((v) => v.id === m.id)) arriving.push(m);
-    });
-    const initial = new Set(a.messages.map((m) => m.id));
-    const initialKinds = new Map(a.messages.map((m) => [m.id, m.kind]));
-    try {
-      const page = await readingPage(
-        this.options.runtime,
-        a.threadId,
-        undefined,
-        a.deliveries,
-        256 * 1024,
-        (m) => this.restoreNativeImages(a, questionEntry(m, a.questions)),
-      );
-      const nativeClients = new Set(page.messages.map((m) => m.clientId));
-      for (const m of page.messages)
-        this.confirmNative(a, m.clientId, m.turnId);
-      // Native history can lag a confirmed receipt. Keep the retained
-      // follow-up projection until the original native item is readable.
-      const retained = a.messages.filter(
-        (m) =>
-          m.provisional &&
-          m.clientId &&
-          initial.has(m.id) &&
-          !nativeClients.has(m.clientId) &&
-          !page.messages.some((item) => item.id === m.id) &&
-          a.deliveries.some(
-            (d) =>
-              d.id === m.clientId &&
-              d.mode === "follow_up" &&
-              d.status === "sent",
-          ),
-      );
-      const additions = arriving.filter(
-        (m) =>
-          !initial.has(m.id) &&
-          !page.messages.some((v) => v.id === m.id) &&
-          !nativeClients.has(m.id),
-      );
-      // Do not overwrite a classification observed while the native page was
-      // in flight with an older copy of the same entry.
-      if (a.backend === "pi") {
-        for (const message of page.messages) {
-          const current = a.messages.find((m) => m.id === message.id);
-          if (
-            message.role === "assistant" &&
-            current?.role === "assistant" &&
-            (current.text === message.text || message.bodyRef === message.id) &&
-            current.kind === "progress" &&
-            initialKinds.get(message.id) !== "progress" &&
-            !message.questionItemId
-          )
-            message.kind = "progress";
-        }
-      }
-      this.rememberCompletedItems(a, page.messages);
-      a.messages = recentWindow(
-        [...page.messages, ...retained, ...additions],
-        [],
-      );
-      a.historyCursor = page.nextCursor ?? undefined;
-      a.readingRevision = (a.readingRevision ?? 0) + 1;
-      this.save();
-      return this.detail(id);
-    } finally {
-      stop();
-    }
   }
   browserMemberOperation(id: string, operationId: string) {
     const a = this.readableAgent(
@@ -2504,76 +2468,15 @@ export class Workspace {
       agent?.deliveries ?? [],
       undefined,
       (m) => {
-        m = questionEntry(m, agent?.questions ?? []);
+        m = nativeImageRefs(
+          agent?.id,
+          threadId,
+          questionEntry(m, agent?.questions ?? []),
+        );
         return project ? project(m) : m;
       },
     );
     return page;
-  }
-  private async restoreNativeImages(agent: RuntimeAgent, message: Message) {
-    if (message.images?.length && this.options.runtime.historyImage) {
-      const restored: MessageImage[] = [];
-      for (const [index, image] of message.images.entries()) {
-        const saved = agent.messages.find((m) => m.id === message.id)?.images?.[
-          index
-        ];
-        if (
-          image.availability === "missing" &&
-          saved &&
-          saved.availability !== "missing" &&
-          this.images.read(agent.id, saved.id, false)
-        ) {
-          restored.push(saved);
-          continue;
-        }
-        if (image.availability !== "missing") {
-          restored.push(image);
-          continue;
-        }
-        try {
-          const file = await this.options.runtime.historyImage(
-            agent.threadId!,
-            image.id,
-          );
-          if (!file) {
-            restored.push(image);
-            continue;
-          }
-          const operation = `history-${image.id}`;
-          const refs = await this.images.upload(agent.id, operation, "", [
-            file,
-          ]);
-          this.images.commit(agent.id, operation, "", refs);
-          restored.push(...refs);
-        } catch {
-          restored.push(image);
-        }
-      }
-      message = { ...message, images: restored };
-    }
-    return message;
-  }
-  userMessageOutline(id: string) {
-    const a = this.agent(id);
-    if (a.role !== "orc")
-      throw new Error("Message outline is available for open Orcs");
-    return this.store.userMessageOutline(a.id);
-  }
-  async agentMessageWindow(
-    id: string,
-    selection: { operation?: string; cursor?: string; direction?: string },
-    project?: (m: Message) => Message,
-  ) {
-    const a = this.agent(id);
-    if (a.role !== "orc")
-      throw new Error("Message outline is available for open Orcs");
-    await this.assertProject(a.project, a.backend);
-    return this.messageNavigation.read(
-      this.options.runtime,
-      a,
-      selection,
-      project,
-    );
   }
   async agentHistory(
     id: string,
@@ -2590,7 +2493,7 @@ export class Workspace {
       cursor,
       agent.deliveries,
       undefined,
-      async (message) => {
+      (message) => {
         const d = message.clientId
           ? agent.deliveries.find((d) => d.id === message.clientId)
           : undefined;
@@ -2599,8 +2502,9 @@ export class Workspace {
           confirmed = true;
           message = associate(message, agent.deliveries);
         }
-        message = await this.restoreNativeImages(
-          agent,
+        message = nativeImageRefs(
+          agent.id,
+          agent.threadId,
           questionEntry(message, agent.questions),
         );
         return project ? project(message) : message;
@@ -2942,7 +2846,6 @@ export class Workspace {
       try {
         handle = await opening;
         a.threadId = handle.threadId;
-        a.historyCursor = handle.historyCursor;
 
         a.model = handle.model ?? a.model;
         a.effort = handle.effort ?? a.effort;
@@ -4086,10 +3989,34 @@ export class Workspace {
       throw new Error("Attachment unavailable");
     return { file, path: this.attachments.filePath(stage, fileId) };
   }
+  private async nativeMedia(a: RuntimeAgent, id: string, preview: boolean) {
+    const thread = a.threadId;
+    const itemId = this.timeline.imageItem(a, id);
+    const runtime = this.options.runtime;
+    if (!thread || !itemId || !runtime.historyImage) return null;
+    const current = () =>
+      !this.disposed &&
+      !this.writeFailure &&
+      a.threadId === thread &&
+      this.timeline.imageItem(a, id) === itemId;
+    try {
+      const item = await nativeMessage(runtime, thread, itemId);
+      if (!current()) return null;
+      const native = this.timeline.nativeImage(a, item, id);
+      if (!native) return null;
+      const file = await runtime.historyImage(thread, native.id);
+      if (!file || !current()) return null;
+      const result = await prepareNativeMedia(file, preview);
+      return current() ? result : null;
+    } catch {
+      return null;
+    }
+  }
   media(id: string, imageId: string, preview: boolean) {
     const a = this.agent(id);
     const upload = this.images.uploadFor(id, imageId);
-    if (upload?.scoped) {
+    if (!upload) return this.nativeMedia(a, imageId, preview);
+    if (upload.scoped) {
       const delivery = a.deliveries.find(
         (d) =>
           d.source === "user" &&
@@ -6345,6 +6272,7 @@ export class Workspace {
     this.followUpAdmissions.clear();
     this.pendingFollowUpTerminals = new WeakMap();
     this.deferredReports.clear();
+    this.timeline.dispose();
     this.branches.dispose();
     for (const watch of this.provisionalWatches) watch.invalidate();
     this.subscribers.clear();

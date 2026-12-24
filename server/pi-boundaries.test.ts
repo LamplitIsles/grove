@@ -1001,7 +1001,7 @@ test("Pi waiting follow-up remains paused until Continue after restore", () =>
       );
       await app.closeTree(root.id, undefined, true);
       await app.resumeHistory("owned", root.threadId!, false);
-      await app.synchronizeDetail(root.id);
+      await app.agentHistory(root.id);
       await Bun.sleep(30);
       expect(f.bodies).toHaveLength(1);
       expect(app.detail(root.id).followUpPaused).toBe(true);

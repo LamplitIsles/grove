@@ -1,3 +1,4 @@
+import { timelineView, untilTimeline } from "./timeline-testing";
 import { afterEach, expect, test } from "bun:test";
 import {
   mkdtempSync,
@@ -323,7 +324,15 @@ test("real HTTP prepares files, admission binds them, and same-origin download p
     const detail = await service.detail(agent.id);
     expect(detail.messages[0].text).toBe(manifest.text);
     expect(detail.messages[0].files).toEqual(refs.files);
-    expect(service.userMessageOutline(agent.id)[0].files).toBe(1);
+    app.startTimeline();
+    const raw = runtime.inputs[0].agentId;
+    await untilTimeline(() => timelineView(app, raw).status === "ready");
+    expect(timelineView(app, raw).messages).toMatchObject([
+      { text: manifest.text, files: refs.files },
+    ]);
+    expect(JSON.stringify(app.store.queueEventsAfter(0, 100))).not.toContain(
+      path,
+    );
     expect((await fetch(download)).status).toBe(403);
     const result = await fetch(download, {
       headers: { "sec-fetch-site": "same-origin" },
@@ -823,7 +832,13 @@ test("finalized rejection retains exact staged refs past cleanup for successor r
       refs.files,
     );
     expect(runtime.inputs).toHaveLength(1);
-    expect(service.media(agent.id, refs.images[0].id, true)).toBeTruthy();
+    expect(await service.media(agent.id, refs.images[0].id, true)).toBeTruthy();
+    app.startTimeline();
+    const raw = runtime.inputs[0].agentId;
+    await untilTimeline(() => timelineView(app, raw).status === "ready");
+    expect(timelineView(app, raw).messages).toMatchObject([
+      { images: refs.images, files: refs.files },
+    ]);
   } finally {
     app.dispose();
   }

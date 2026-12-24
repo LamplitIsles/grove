@@ -5,6 +5,8 @@ export default defineConfig({
   testDir: ".",
   testMatch: [
     "follow-up.spec.ts",
+    "questions-card.spec.ts",
+    "optimistic-answer.spec.ts",
     "message-attachments.spec.ts",
     "composer-ime.spec.ts",
     "skill-fuzzy.spec.ts",
