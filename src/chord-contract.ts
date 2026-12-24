@@ -9,9 +9,19 @@ import { z } from "zod";
 import type { Detail, Human, Snapshot } from "./contracts";
 
 export type SendResult = Detail;
+export const queueProgressSchema = z
+  .object({
+    generation: z.string().min(1),
+    head: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type BrowserDetail = Detail & {
+  queueProgress: z.infer<typeof queueProgressSchema>;
+};
 export type View = {
-  snapshot: Snapshot;
-  details: Record<string, Detail>;
+  snapshot: Omit<Snapshot, "agents">;
+  details: Record<string, BrowserDetail>;
   users?: Human[];
 };
 export type Receipt = {
@@ -298,7 +308,7 @@ const question = z.object({
   at: z.number(),
 });
 const human = z.object({ id, name: z.string(), color: z.string() });
-const agent = z.object({
+export const agent = z.object({
   participants: z
     .array(z.object({ user: human, lastSpokeAt: z.number() }))
     .optional(),
@@ -458,13 +468,15 @@ export const snapshotSchema = z.object({
     .optional(),
 });
 export const viewSchema = z.object({
-  snapshot: snapshotSchema,
+  snapshot: snapshotSchema.omit({ agents: true }),
   details: z.record(
     z.string(),
-    detailSchema.transform((detail) => ({
-      ...detail,
-      messages: [] as Detail["messages"],
-    })),
+    detailSchema
+      .extend({ queueProgress: queueProgressSchema })
+      .transform((detail) => ({
+        ...detail,
+        messages: [] as Detail["messages"],
+      })),
   ),
   users: z.array(human).optional(),
 });

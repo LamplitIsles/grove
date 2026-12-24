@@ -1,3 +1,4 @@
+import { sessionChangeSchema, type SessionChange } from "../src/queue-contract";
 import { Timeline, nativeImageRefs } from "./timeline";
 import { log } from "./log";
 import { memberDelivery } from "./browser-presentation";
@@ -87,6 +88,17 @@ type ProvisionalWatch = {
 
 function reviewTargetText(target: ReviewTarget) {
   return `${target.profile} · spec ${target.spec} · fixed point ${target.fixedPoint} → reviewed HEAD ${target.reviewedHead}`;
+}
+
+function recoveryCount(a: RuntimeAgent, audience: "browser" | "all") {
+  let count = 0;
+  for (const d of a.deliveries) {
+    if (d.mode === "follow_up" || d.status === "sent") continue;
+    if (audience === "browser" && a.role === "orc" && memberDelivery(d))
+      continue;
+    count++;
+  }
+  return count;
 }
 
 function pendingFollowUp(d: Delivery) {
@@ -202,6 +214,10 @@ type QueueProjection = {
 };
 type InstanceSessionBlocker = InstanceStatus["sessions"][number];
 export class Workspace {
+  private readonly sessionProjection = new Map<
+    string,
+    NonNullable<SessionChange["session"]>
+  >();
   private readonly queueProjection = new Map<string, QueueProjection>();
   private instanceAction = false;
   private shuttingDown = false;
@@ -415,7 +431,10 @@ export class Workspace {
   }
   private readonly state: State;
   private readonly handles = new Map<string, RuntimeHandle>();
-  private readonly subscribers = new Set<() => void>();
+  private readonly subscribers = new Set<{
+    listener: () => void;
+    sessionId?: string;
+  }>();
   private readonly provisionalWatches = new Set<ProvisionalWatch>();
   private readonly treeActions = new Set<string>();
   private readonly closingTrees = new Set<string>();
@@ -786,6 +805,12 @@ export class Workspace {
     for (const event of this.store.queueEventsFor(
       this.state.agents.map((a) => a.id),
     )) {
+      if ("session" in event.change) {
+        if (event.change.session)
+          this.sessionProjection.set(event.sessionId, event.change.session);
+        else this.sessionProjection.delete(event.sessionId);
+        continue;
+      }
       if ("timeline" in event.change) {
         this.timeline.replay(event.sessionId, event.change.timeline);
         continue;
@@ -804,9 +829,7 @@ export class Workspace {
     }
     this.branches = new DirectoryBranches(
       () => {
-        if (this.disposed) return;
-        this.state.revision++;
-        for (const listener of this.subscribers) listener();
+        if (!this.writeFailure) this.save();
       },
       {
         ...options.branches,
@@ -914,7 +937,7 @@ export class Workspace {
       ? project.path
       : "remote:" + projectDirectoryKey(project);
   }
-  private save() {
+  private save(changedUserId?: string) {
     if (this.disposed) return;
     for (const watch of this.provisionalWatches)
       if (
@@ -936,7 +959,7 @@ export class Workspace {
       change: QueueChange;
       projection: QueueProjection;
     }[] = [];
-    const dirtyQueues = this.store.queueDirtySessions();
+    const dirtySessions = this.store.queueDirtySessions();
     for (const a of this.state.agents) {
       if (a.role !== "orc") continue;
       const previous = this.queueProjection.get(a.id);
@@ -944,7 +967,7 @@ export class Workspace {
       const canContinue = this.canContinueFollowUps(a);
       if (
         previous &&
-        !dirtyQueues.has(a.id) &&
+        !dirtySessions.has(a.id) &&
         previous.paused === paused &&
         previous.canContinue === canContinue
       )
@@ -998,15 +1021,76 @@ export class Workspace {
     const resets = this.timeline.resets(
       this.state.revision === 0 ? this.state.agents : timelineChanges.sessions,
     );
+    for (const { a } of timelineChanges.questions) dirtySessions.add(a.id);
+    for (const { a, d } of timelineChanges.deliveries)
+      if (a.ownerId && d.authorUserId) dirtySessions.add(a.ownerId);
+
+    const candidates: { a: RuntimeAgent; position: number }[] = [];
+    const agents = new Map(this.state.agents.map((a) => [a.id, a]));
+    let nextPosition = 0;
+    for (const a of this.state.agents) {
+      const previous = this.sessionProjection.get(a.id);
+      // Leave gaps on close. Reopened sessions are appended like new sessions.
+      const position = Math.max(nextPosition, previous?.position ?? 0);
+      if (!a.closed) nextPosition = position + 1;
+      if (
+        !previous ||
+        a.closed ||
+        this.state.revision === 0 ||
+        previous.position !== position ||
+        dirtySessions.has(a.id) ||
+        (changedUserId &&
+          previous.participants?.some((p) => p.user.id === changedUserId)) ||
+        Object.entries(
+          this.liveFields(a, a.ownerId ? agents.get(a.ownerId) : undefined),
+        ).some(
+          ([key, value]) =>
+            JSON.stringify(previous[key as keyof Agent]) !==
+            JSON.stringify(value),
+        )
+      )
+        candidates.push({ a, position });
+    }
+    const summaries: { sessionId: string; change: SessionChange }[] = [];
+    if (this.state.revision === 0)
+      for (const sessionId of this.store.retiredProjectionIds()) {
+        resets.push(sessionId);
+        summaries.push({ sessionId, change: { session: null } });
+      }
+    const projectSessions = () => {
+      for (const { a, position } of candidates) {
+        const change = sessionChangeSchema.parse({
+          session: a.closed
+            ? null
+            : {
+                ...this.publicAgent(a, "browser"),
+                position,
+                participants:
+                  a.role === "orc" ? this.store.participants(a.id) : undefined,
+              },
+        });
+        if (
+          JSON.stringify(change.session) !==
+          JSON.stringify(this.sessionProjection.get(a.id))
+        )
+          summaries.push({ sessionId: a.id, change });
+      }
+      return summaries;
+    };
     try {
       this.store.flush(
         queueChanges.map(({ sessionId, change }) => ({ sessionId, change })),
         resets,
+        candidates.length || summaries.length ? projectSessions : undefined,
       );
     } catch (error) {
       this.writeFailure = error;
       this.timeline.dispose();
       throw error;
+    }
+    for (const { sessionId, change } of summaries) {
+      if (change.session) this.sessionProjection.set(sessionId, change.session);
+      else this.sessionProjection.delete(sessionId);
     }
     this.timeline.committed(timelineChanges, resets);
     for (const { sessionId, projection } of queueChanges)
@@ -1024,12 +1108,18 @@ export class Workspace {
       this.state.agents.map((a) => this.branchKey(a.project)),
     );
     this.state.revision++;
-    for (const listener of this.subscribers) listener();
+    // A selected detail can also change without a new public summary.
+    for (const a of timelineChanges.windows) dirtySessions.add(a.id);
+    for (const id of timelineChanges.fenceSessions) dirtySessions.add(id);
+    for (const { sessionId } of summaries) dirtySessions.add(sessionId);
+    for (const { listener, sessionId } of this.subscribers)
+      if (!sessionId || dirtySessions.has(sessionId)) listener();
     this.scheduleFollowUpChecks();
   }
-  subscribe(listener: () => void) {
-    this.subscribers.add(listener);
-    return () => this.subscribers.delete(listener);
+  subscribe(listener: () => void, sessionId?: string) {
+    const subscription = { listener, sessionId };
+    this.subscribers.add(subscription);
+    return () => this.subscribers.delete(subscription);
   }
   watchProvisional(id: string, messages: Message[], signal: AbortSignal) {
     this.agent(id);
@@ -1078,6 +1168,7 @@ export class Workspace {
           message.delivery.author = user;
       }
     }
+    if (!this.writeFailure) this.save(user.id);
   }
   private confirmNative(a: RuntimeAgent, clientId?: string, turnId?: string) {
     const d = clientId
@@ -1731,10 +1822,44 @@ export class Workspace {
         : new Error("Session not found");
     return a;
   }
-  private publicAgent(a: RuntimeAgent): Agent {
+  // These can change without a write to this agent's durable rows.
+  private liveFields(a: RuntimeAgent, owner?: RuntimeAgent) {
+    const execution = this.currentExecutions.get(a.id);
+    const sharedDirectory =
+      owner &&
+      this.branches.shares(
+        this.branchKey(owner.project),
+        this.branchKey(a.project),
+      );
+    return {
+      workingSince: a.workingSince,
+      connection: this.connections.get(a.id),
+      currentExecution:
+        execution &&
+        execution.handle === this.handles.get(a.id) &&
+        execution.threadId === a.threadId &&
+        !a.closed &&
+        !this.disposed
+          ? execution.view
+          : undefined,
+      userHandoff: this.publishedHandoffs.get(a.id),
+      finalFailure: this.finalFailures.get(a.id),
+      treeFast: (owner ?? a).treeFast ?? (owner ?? a).serviceTier !== "default",
+      treeFastError: (owner ?? a).treeFastError,
+      treeFastBusy: this.treeActions.has(owner?.id ?? a.id),
+      directoryBranch: sharedDirectory
+        ? undefined
+        : this.branches.value(this.branchKey(a.project)),
+    };
+  }
+  private publicAgent(
+    a: RuntimeAgent,
+    audience: "browser" | "all" = "all",
+  ): Agent {
     this.readableAgent(a);
     const {
       token: _token,
+      roleDivisionSnapshot: _roleDivisionSnapshot,
       reviewerSnapshot: _reviewerSnapshot,
       researcherSnapshot: _researcherSnapshot,
       orcPromptSnapshot: _orcPromptSnapshot,
@@ -1747,13 +1872,6 @@ export class Workspace {
       deliveries: _deliveries,
       ...agent
     } = a;
-    const owner = this.state.agents.find((o) => o.id === a.ownerId);
-    const sharedDirectory =
-      owner &&
-      this.branches.shares(
-        this.branchKey(owner.project),
-        this.branchKey(a.project),
-      );
     const interrupted =
       a.state === "idle" &&
       (a.error === interruptedWork ||
@@ -1761,19 +1879,18 @@ export class Workspace {
     const publicError = interrupted
       ? a.error?.slice(interruptedWork.length + 2) || undefined
       : agent.error;
+    const live = this.liveFields(
+      a,
+      a.ownerId ? this.state.agents.find((o) => o.id === a.ownerId) : undefined,
+    );
+    if (
+      live.currentExecution &&
+      a.deliveries.some((d) => d.status === "sending" || d.status === "queued")
+    )
+      live.currentExecution = undefined;
     return structuredClone({
       ...agent,
-      connection: this.connections.get(a.id),
-      currentExecution:
-        this.currentExecutions.get(a.id)?.handle === this.handles.get(a.id) &&
-        this.currentExecutions.get(a.id)?.threadId === a.threadId &&
-        !a.closed &&
-        !this.disposed &&
-        !a.deliveries.some(
-          (d) => d.status === "sending" || d.status === "queued",
-        )
-          ? this.currentExecutions.get(a.id)?.view
-          : undefined,
+      ...live,
       lastInterrupted: interrupted ? true : undefined,
       workUnconfirmed:
         a.turnEnded === false ||
@@ -1784,13 +1901,9 @@ export class Workspace {
           a.role !== "orc" &&
           a.state === "error" &&
           a.piMemberTerminalVerified !== true),
-      userHandoff: this.publishedHandoffs.get(a.id),
-      finalFailure: this.finalFailures.get(a.id),
       unansweredCount: a.questions.filter((q) => q.state === "unanswered")
         .length,
-      recoveryCount: a.deliveries.filter(
-        (d) => d.mode !== "follow_up" && d.status !== "sent",
-      ).length,
+      recoveryCount: recoveryCount(a, audience),
       followUpCount: a.deliveries.filter(pendingFollowUp).length,
       error: publicError?.slice(0, 8000),
       questions: agent.questions.slice(-100).map((q) => ({
@@ -1803,22 +1916,18 @@ export class Workspace {
         answer: undefined,
         recoveryRef: true,
       })),
-      treeFast: (owner ?? a).treeFast ?? (owner ?? a).serviceTier !== "default",
-      treeFastError: (owner ?? a).treeFastError,
-      treeFastBusy: this.treeActions.has(owner?.id ?? a.id),
-      directoryBranch: sharedDirectory
-        ? undefined
-        : this.branches.value(this.branchKey(a.project)),
     });
   }
-  snapshot(): Snapshot {
+  snapshotMetadata(): Omit<Snapshot, "agents"> {
     if (this.writeFailure) throw this.writeFailure;
+    return { settings: null, revision: this.state.revision };
+  }
+  snapshot(): Snapshot {
     return {
+      ...this.snapshotMetadata(),
       agents: this.state.agents
         .filter((a) => !a.closed)
         .map((a) => this.publicAgent(a)),
-      settings: null,
-      revision: this.state.revision,
     };
   }
   // External responses can include user-authored conversation text and runtime
@@ -1919,13 +2028,7 @@ export class Workspace {
     );
   }
   browserRecoveryCount(id: string) {
-    const a = this.agent(id);
-    return a.deliveries.filter(
-      (d) =>
-        d.mode !== "follow_up" &&
-        d.status !== "sent" &&
-        (a.role !== "orc" || !memberDelivery(d)),
-    ).length;
+    return recoveryCount(this.agent(id), "browser");
   }
   recoveryPage(id: string, cursor?: string) {
     return this.recoveryPageFor(id, cursor, false);

@@ -1,5 +1,5 @@
 import { openGrove } from "../src/chord-client";
-import { timelineView, untilTimeline } from "./timeline-testing";
+import { sessionView, timelineView, untilTimeline } from "./timeline-testing";
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -146,6 +146,18 @@ async function openFixture(
     session,
     register,
     call,
+    pull: async (previous?: QueueSyncPage) =>
+      queueSyncPageSchema.parse(
+        await (
+          await call(
+            `/api/queue-sync?after=${previous?.head ?? 0}`,
+            session,
+            "GET",
+            undefined,
+            previous && binding(previous),
+          )
+        ).json(),
+      ),
     get app() {
       return app;
     },
@@ -453,40 +465,41 @@ test("expiry of an active long poll is distinguishable from revocation", async (
   }
 });
 
-test("queue event and business admission roll back together", async () => {
-  const directory = mkdtempSync(join(tmpdir(), "grove-queue-rollback-"));
-  const runtime = new FakeRuntime();
-  const app = new Workspace({
-    directory,
-    runtime,
-    projects: async () => fixtureProjects,
+for (const field of ["upsert", "session"])
+  test(`${field} event failure rolls back the shared cursor and business admission`, async () => {
+    const directory = mkdtempSync(join(tmpdir(), "grove-queue-rollback-"));
+    const runtime = new FakeRuntime();
+    const app = new Workspace({
+      directory,
+      runtime,
+      projects: async () => fixtureProjects,
+    });
+    try {
+      const a = await app.createOrc("alpha");
+      await app.send(a.id, "working", "first");
+      const before = app.store.queueProgress().head;
+      app.store.sqlite.exec(
+        `CREATE TRIGGER fail_queue_event BEFORE INSERT ON queue_events WHEN json_type(new.change, '$.${field}') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`,
+      );
+      await expect(
+        app.enqueueFollowUp(a.id, "queued", "rolled-back"),
+      ).rejects.toThrow();
+      expect(app.store.queueProgress().head).toBe(before);
+      expect(
+        app.store.sqlite
+          .query(
+            "SELECT operation_id FROM deliveries WHERE operation_id='rolled-back'",
+          )
+          .get(),
+      ).toBeNull();
+      expect(
+        runtime.inputs.some((input) => input.clientId === "rolled-back"),
+      ).toBe(false);
+    } finally {
+      app.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
-  try {
-    const a = await app.createOrc("alpha");
-    await app.send(a.id, "working", "first");
-    const before = app.store.queueProgress().head;
-    app.store.sqlite.exec(
-      "CREATE TRIGGER fail_queue_event BEFORE INSERT ON queue_events BEGIN SELECT RAISE(ABORT, 'fixture failure'); END",
-    );
-    await expect(
-      app.enqueueFollowUp(a.id, "queued", "rolled-back"),
-    ).rejects.toThrow();
-    expect(app.store.queueProgress().head).toBe(before);
-    expect(
-      app.store.sqlite
-        .query(
-          "SELECT operation_id FROM deliveries WHERE operation_id='rolled-back'",
-        )
-        .get(),
-    ).toBeNull();
-    expect(
-      runtime.inputs.some((input) => input.clientId === "rolled-back"),
-    ).toBe(false);
-  } finally {
-    app.dispose();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 test("queue pages preserve ordered cursor boundaries", async () => {
   const f = await fixture();
@@ -547,6 +560,8 @@ test("legacy persisted queue initializes without replaying unknown or completed 
     {
       id: "old",
       token: "private",
+      roleDivisionSnapshot: "private division",
+      orcPromptSnapshot: "private prompt",
       role: "orc",
       title: "old",
       project: fixtureProjects[0],
@@ -602,8 +617,14 @@ test("legacy persisted queue initializes without replaying unknown or completed 
   });
   try {
     const events = app.store.queueEventsAfter(0, 100);
-    expect(events).toHaveLength(1);
-    if ("timeline" in events[0].change) throw Error("Expected queue change");
+    expect(events).toHaveLength(2);
+    expect(events[1].change).toMatchObject({
+      session: { id: "old", position: 0, state: "idle", recoveryCount: 0 },
+    });
+    expect(JSON.stringify(events[1])).not.toMatch(
+      /lastActivityAt|unknown report|private/,
+    );
+    if (!("upsert" in events[0].change)) throw Error("Expected queue change");
     expect(events[0].change.paused).toBe(true);
     expect(events[0].change.upsert.map((row) => row.item.id)).toEqual([
       "waiting",
@@ -614,6 +635,128 @@ test("legacy persisted queue initializes without replaying unknown or completed 
   } finally {
     app.dispose();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("authenticated session replay follows renames, retires closed summaries and resumes in list order", async () => {
+  const f = await fixture();
+  try {
+    const first = await f.app.createOrc("alpha");
+    const second = await f.app.createOrc("beta");
+    const { pull } = f;
+    const sessions = (page: QueueSyncPage) =>
+      page.events.flatMap((e) =>
+        "session" in e.change
+          ? [{ id: e.sessionId, session: e.change.session }]
+          : [],
+      );
+    const before = await pull();
+    const id = before.instanceId + ":" + first.id;
+    const other = before.instanceId + ":" + second.id;
+    expect([
+      ...new Map(
+        sessions(before).map((row) => [row.session?.id, row.session?.position]),
+      ),
+    ]).toEqual([
+      [id, 0],
+      [other, 1],
+    ]);
+    await f.app.rename(first.id, "retired title");
+    const renamed = await pull(before);
+    expect(sessions(renamed)).toMatchObject([
+      {
+        id,
+        session: {
+          id,
+          hostId: before.instanceId,
+          closed: false,
+          title: "retired title",
+          position: 0,
+        },
+      },
+    ]);
+    await f.app.closeTree(first.id);
+    const closed = await pull(renamed);
+    expect(sessions(closed)).toEqual([{ id, session: null }]);
+    const cold = await pull();
+    expect(
+      sessions(cold)
+        .filter((row) => row.id === id)
+        .every((row) => row.session === null),
+    ).toBe(true);
+    expect(JSON.stringify(cold)).not.toContain("retired title");
+    f.restart();
+    const resumed = await pull(closed);
+    expect(sessions(resumed)).toEqual([]);
+    await f.app.resumeHistory("alpha", first.threadId!, false);
+    const reopened = await pull(resumed);
+    expect(sessions(reopened)).toMatchObject([
+      { id, session: { id, position: 2, closed: false } },
+    ]);
+    expect(f.runtime.inputs).toHaveLength(0);
+  } finally {
+    f.close();
+  }
+});
+
+test("restart clears externally closed and removed projections and releases the previous long poll", async () => {
+  const f = await fixture();
+  try {
+    const closed = await f.app.createOrc("alpha");
+    const removed = await f.app.createOrc("beta");
+    for (const a of [closed, removed]) {
+      await f.app.rename(a.id, "retired title");
+      f.runtime.historyItems.set(a.threadId!, [
+        { id: "retired", role: "assistant", text: "retired body", at: 1 },
+      ]);
+    }
+    const { pull } = f;
+    await pull();
+    await untilTimeline(() =>
+      [closed, removed].every(
+        (a) => timelineView(f.app, a.id).status === "ready",
+      ),
+    );
+    const before = await pull();
+    expect(JSON.stringify(before)).toContain("retired body");
+    const subscribed = Promise.withResolvers<void>();
+    const subscribe = f.app.subscribe.bind(f.app);
+    spyOn(f.app, "subscribe").mockImplementation((listener) => {
+      subscribed.resolve();
+      return subscribe(listener);
+    });
+    const pending = f.call(
+      `/api/queue-sync?after=${before.head}&wait=1`,
+      f.session,
+      "GET",
+      undefined,
+      binding(before),
+    );
+    await subscribed.promise;
+    f.app.store.sqlite
+      .query("UPDATE sessions SET closed=1 WHERE id=?")
+      .run(closed.id);
+    f.app.store.sqlite.query("DELETE FROM sessions WHERE id=?").run(removed.id);
+    f.restart();
+    expect((await pending).status).toBe(503);
+    const delta = await pull(before);
+    for (const a of [closed, removed]) {
+      expect(
+        delta.events
+          .filter((e) => e.sessionId === before.instanceId + ":" + a.id)
+          .map((e) => e.change),
+      ).toEqual([{ timeline: null }, { session: null }]);
+    }
+    const cold = await pull();
+    expect(JSON.stringify(cold)).not.toContain("retired");
+    expect(cold.events.map((e) => e.sequence)).toEqual(
+      Array.from({ length: cold.head }, (_, i) => i + 1),
+    );
+    f.restart();
+    expect((await pull(cold)).events).toEqual([]);
+    expect(f.runtime.inputs).toHaveLength(0);
+  } finally {
+    f.close();
   }
 });
 
@@ -631,18 +774,19 @@ test("close and explicit reopen keep queue state aligned without sending input",
     const turnId = app.detail(a.id).turnId!;
     await app.enqueueFollowUp(a.id, "queued", "queued");
     await app.stop(a.id, turnId);
+    expect(sessionView(app, a.id)?.state).toBe("stopping");
     runtime.emit(a.id, { type: "completed", turnId, status: "interrupted" });
     await app.cancelFollowUp(a.id, "queued");
     await app.closeTree(a.id);
     const closed = app.store
       .queueEventsAfter(0, 100)
-      .filter((event) => event.sessionId === a.id)
+      .filter((event) => event.sessionId === a.id && "upsert" in event.change)
       .at(-1)!;
     expect(closed.change).toMatchObject({ paused: false, canContinue: false });
     await app.resumeHistory("alpha", app.store.byId(a.id)!.threadId!, false);
     const reopened = app.store
       .queueEventsAfter(closed.sequence, 100)
-      .filter((event) => event.sessionId === a.id);
+      .filter((event) => event.sessionId === a.id && "upsert" in event.change);
     expect(reopened.at(-1)?.change).toMatchObject({
       paused: !!app.detail(a.id).followUpPaused,
       canContinue: true,
@@ -785,6 +929,46 @@ test("authenticated timeline backfills the selection first, deduplicates overlap
     ]);
     expect(cursors).toEqual(["31", "1"]);
     const page = await pull();
+    const summaries = page.events.flatMap((e) =>
+      e.sessionId === qualified && "session" in e.change && e.change.session
+        ? [e.change.session]
+        : [],
+    );
+    expect(
+      summaries.some(
+        (a) =>
+          a.unansweredCount === 1 &&
+          a.questions[0]?.notificationText === "which?",
+      ),
+    ).toBe(true);
+    expect(summaries.at(-1)).toMatchObject({
+      unansweredCount: 0,
+      questions: [
+        { state: "answered", text: "", options: [], recoveryRef: true },
+      ],
+      participants: [
+        {
+          user: { name: "Alice" },
+          lastSpokeAt: f.app.store.participants(id)[0].lastSpokeAt,
+        },
+      ],
+    });
+    expect(JSON.stringify(summaries)).not.toContain("blue");
+    const profile = await f.call("/api/auth/profile", f.session, "POST", {
+      name: "Alicia",
+      color: f.auth.users()[0].color,
+    });
+    expect(profile.status).toBe(200);
+    expect(
+      (await pull()).events.filter(
+        (e) => e.sequence > page.head && "session" in e.change,
+      ),
+    ).toMatchObject([
+      {
+        sessionId: qualified,
+        change: { session: { participants: [{ user: { name: "Alicia" } }] } },
+      },
+    ]);
     expect(
       page.events
         .filter(
@@ -905,6 +1089,26 @@ test("an Orc hides member reports while the member timeline retains its own visi
     const page = queueSyncPageSchema.parse(
       await (await f.call("/api/queue-sync", f.session)).json(),
     );
+    const memberId = page.instanceId + ":" + worker.id;
+    expect(
+      page.events
+        .filter((e) => e.sessionId === memberId && "session" in e.change)
+        .at(-1)?.change,
+    ).toMatchObject({
+      session: {
+        id: memberId,
+        hostId: page.instanceId,
+        ownerId: page.instanceId + ":" + a.id,
+        role: "worker",
+        state: "working",
+      },
+    });
+    f.runtime.emit(worker.id, {
+      type: "completed",
+      turnId: f.app.detail(worker.id).turnId!,
+      status: "completed",
+    });
+    expect(sessionView(f.app, worker.id)?.state).toBe("idle");
     expect(JSON.stringify(page)).not.toContain("hidden report");
     expect(JSON.stringify(page)).not.toContain(token);
     expect(

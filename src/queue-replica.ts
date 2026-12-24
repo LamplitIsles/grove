@@ -6,6 +6,7 @@ import QueueSharedWorker from "@livestore/adapter-web/shared-worker?sharedworker
 import {
   queueSchema,
   entries,
+  openSessions,
   sessions,
   progress,
   timelines,
@@ -13,7 +14,7 @@ import {
   timelineQuestions,
 } from "./queue-schema";
 import { queueSyncPageSchema } from "./queue-contract";
-import type { Delivery, Message, Question } from "./contracts";
+import type { Agent, Delivery, Message, Question } from "./contracts";
 
 export type TimelineView = {
   sessionId: string;
@@ -98,6 +99,8 @@ export function watchQueue(
   userId: string,
   show: (view: QueueView | null) => void,
   signedOut: () => void,
+  list: (instanceId: string, agents: Agent[]) => void,
+  applied: (generation: string, sequence: number) => void,
   attach: (reader: TimelineReader | undefined) => void,
 ) {
   const abort = new AbortController();
@@ -263,13 +266,30 @@ export function watchQueue(
       };
       return store.subscribe(header, update);
     });
+    // A cold replay can span many pages. Validate navigation only after the
+    // initial committed prefix, so an older page cannot retire a valid route.
+    const sessionRows = openSessions.orderBy("position", "asc");
+    let watching = false;
+    let stopList: (() => void) | undefined;
     render = () => {
-      if (!current || abort.signal.aborted) return;
+      if (abort.signal.aborted) return;
+      const sequence = store.query(progress.where({ id: 1 }))[0]?.sequence ?? 0;
+      if (!watching && sequence >= page.head) {
+        watching = true;
+        stopList = store.subscribe(sessionRows, (rows) => {
+          if (abort.signal.aborted) return;
+          list(
+            instanceId,
+            rows.map((row) => JSON.parse(row.summary)),
+          );
+        });
+      }
+      applied(generation, sequence);
+      if (!current) return;
       if (!current.startsWith(instanceId + ":")) {
         show(null);
         return;
       }
-      const sequence = store.query(progress.where({ id: 1 }))[0]?.sequence ?? 0;
       const meta = store.query(sessions.where({ sessionId: current }))[0];
       const rows = store.query(
         entries.where({ sessionId: current }).orderBy("position", "asc"),
@@ -283,7 +303,11 @@ export function watchQueue(
         generation,
       });
     };
-    unsubscribe = store.subscribe(progress.where({ id: 1 }), render);
+    const stopProgress = store.subscribe(progress.where({ id: 1 }), render);
+    unsubscribe = () => {
+      stopProgress();
+      stopList?.();
+    };
     render();
     await stopped;
     if (!abort.signal.aborted) throw new Error("Replica stopped");

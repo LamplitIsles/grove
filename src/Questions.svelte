@@ -5,7 +5,7 @@
   import { Button } from "$lib/components/ui/button/index.js";
   import Markdown from "./Markdown.svelte";
   import LegacyPendingAction from "./LegacyPendingAction.svelte";
-  import { storagePrefix, readingCache, reserveSubmission } from "./api";
+  import { storagePrefix, reserveSubmission } from "./api";
   import { tick, untrack, onMount } from "svelte";
   import type { Answer, Delivery, Question } from "./contracts";
   import * as m from "./paraglide/messages";
@@ -47,9 +47,9 @@
     const item = selectedItem;
     if (item && item !== requested) { requested = item; currentId = untrack(() => questions.find(q => q.itemId === item)?.id); }
   });
-  function select(id: string) { currentId = id; if (!readonly) readingCache.writeDevice(`${storageKey}/current`, id); }
+  function select(id: string) { currentId = id; if (!readonly) localStorage.setItem(`${storageKey}/current`, id); }
   function move(offset: number) { const next = batch[index+offset]; if (next) { feedback = ""; select(next.id); } }
-  function setDraft(q: Question, d: Draft) { if (locked) return; feedback = ""; select(q.id); drafts[q.id] = d; readingCache.writeDevice(storageKey, JSON.stringify(drafts)); }
+  function setDraft(q: Question, d: Draft) { if (locked) return; feedback = ""; select(q.id); drafts[q.id] = d; localStorage.setItem(storageKey, JSON.stringify(drafts)); }
   async function missing(q: Question) { select(q.id); feedback = "Answer this question before sending the batch."; await tick(); panel?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }
   async function submit() {
     if (!connected || locked || recovering || !batch.length || composing || !onanswer) return;

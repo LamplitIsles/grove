@@ -2,8 +2,9 @@ import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { readMigrationFiles } from "drizzle-orm/migrator";
-import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
+import type { SessionChange } from "../src/queue-contract";
 import type { Question } from "../src/contracts";
 import type { RuntimeAgent, RuntimeDelivery as Delivery } from "./runtime";
 import * as s from "./schema";
@@ -485,6 +486,7 @@ export class WorkspaceStore {
       deliveries: [...this.deliveries.values()],
       questions: [...this.questions.values()],
       windows: new Set(this.windows),
+      fenceSessions: [...this.fences.values()].map((f) => f.sessionId),
     };
   }
   queueDirtySessions() {
@@ -548,6 +550,25 @@ export class WorkspaceStore {
       .limit(limit)
       .all();
   }
+  // Sessions can disappear while the instance is offline. Keep their payloads
+  // in SQLite while identifying replicas that still need explicit resets.
+  retiredProjectionIds() {
+    const open = this.db
+      .select({ id: s.sessions.id })
+      .from(s.sessions)
+      .where(eq(s.sessions.closed, false));
+    return this.db
+      .selectDistinct({ id: s.queueEvents.sessionId })
+      .from(s.queueEvents)
+      .where(
+        and(
+          notInArray(s.queueEvents.sessionId, open),
+          sql`(json_type(${s.queueEvents.change}, '$.session') = 'object' OR json_type(${s.queueEvents.change}, '$.timeline') = 'object')`,
+        ),
+      )
+      .all()
+      .map((row) => row.id);
+  }
   *queueEventsFor(sessionIds: string[]) {
     for (const sessionId of sessionIds) {
       let after = 0;
@@ -562,6 +583,7 @@ export class WorkspaceStore {
   flush(
     queueChanges: { sessionId: string; change: s.QueueChange }[] = [],
     resets: string[] = [],
+    summaries?: () => { sessionId: string; change: SessionChange }[],
   ) {
     if (
       !this.sessions.size &&
@@ -571,6 +593,7 @@ export class WorkspaceStore {
       !this.deleted.size &&
       !this.fences.size &&
       !queueChanges.length &&
+      !summaries &&
       !resets.length
     )
       return;
@@ -727,6 +750,20 @@ export class WorkspaceStore {
             ),
           )
           .run();
+      // Read participants on this connection after updating tree activity.
+      for (const { sessionId, change } of summaries?.() ?? []) {
+        if (!change.session)
+          tx.update(s.queueEvents)
+            .set({ change })
+            .where(
+              and(
+                eq(s.queueEvents.sessionId, sessionId),
+                sql`json_type(${s.queueEvents.change}, '$.session') = 'object'`,
+              ),
+            )
+            .run();
+        tx.insert(s.queueEvents).values({ sessionId, change }).run();
+      }
     });
     this.sessions.clear();
     this.configs.clear();
@@ -941,7 +978,10 @@ export class WorkspaceStore {
       .limit(1)
       .get();
   }
+  private readonly closing = new AbortController();
+  readonly closed = this.closing.signal;
   close() {
+    this.closing.abort();
     this.windows.clear();
     this.sessions.clear();
     this.configs.clear();

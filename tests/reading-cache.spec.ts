@@ -116,74 +116,24 @@ for (const failure of ["QuotaExceededError", "SecurityError"]) {
   });
 }
 
-test("a quota failure while caching the snapshot does not disconnect the conversation", async ({
+test("closing a synchronized session retains its local draft", async ({
   page,
 }) => {
-  await page.addInitScript(() => {
-    const prefix = `flickgrove/${location.origin}`;
-    localStorage.setItem(`${prefix}/detail/unused`, "old reading cache");
-    const setItem = Storage.prototype.setItem;
-    Storage.prototype.setItem = function (key, value) {
-      if (
-        key === `${prefix}/snapshot` &&
-        this.getItem(`${prefix}/detail/unused`)
-      ) {
-        throw new DOMException(
-          `Setting the value of '${key}' exceeded the quota.`,
-          "QuotaExceededError",
-        );
-      }
-      setItem.call(this, key, value);
-    };
-  });
   await page.goto("/");
   await newSession(page);
   await page.getByRole("option", { name: "Alpha", exact: true }).click();
   await createSession(page);
-  // Fill again after startup cleanup so the live update must handle a rejected
-  // write, rather than relying only on reclaiming obsolete startup records.
-  await page.evaluate(() =>
-    localStorage.setItem(
-      `flickgrove/${location.origin}/detail/unused`,
-      JSON.stringify({ at: 0, value: {} }),
-    ),
-  );
   const input = page.getByRole("textbox", { name: "Message Orc", exact: true });
-  await input.fill("Quota recovery test");
-  await input.press("Enter");
-  await expect(page.getByText("Received.", { exact: true })).toBeVisible();
-  expect(
-    await page.evaluate(() =>
-      localStorage.getItem(`flickgrove/${location.origin}/detail/unused`),
-    ),
-  ).toBeNull();
   const id = await page.evaluate(
     () => history.state.grove.details.at(-1) as string,
   );
-  await expect
-    .poll(() =>
-      page.evaluate(
-        (id) =>
-          !!localStorage.getItem(`flickgrove/${location.origin}/detail/${id}`),
-        id,
-      ),
-    )
-    .toBe(true);
   await input.fill("Keep my draft after closing");
   await input.press("Alt+x");
   await page
     .getByRole("button", { name: "Close session", exact: true })
     .click();
   await expect(page.getByText("Tree closed.", { exact: true })).toBeVisible();
-  await expect
-    .poll(() =>
-      page.evaluate(
-        (id) =>
-          localStorage.getItem(`flickgrove/${location.origin}/detail/${id}`),
-        id,
-      ),
-    )
-    .toBeNull();
+  await expect(page.locator(`[data-agent-id="${id}"]`)).toHaveCount(0);
   expect(
     await page.evaluate(
       (id) =>

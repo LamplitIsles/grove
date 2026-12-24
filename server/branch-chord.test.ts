@@ -1,3 +1,4 @@
+import { sessionView } from "./timeline-testing";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
@@ -126,11 +127,9 @@ test("execution Peer branch updates traverse real Chord, isolate same-name peers
   await Bun.sleep(120);
   expect(l!.snapshot.revision).toBe(revision);
   fixtureGit(left.repo, "switch", "-c", "left-only");
-  await until(
-    () =>
-      l?.snapshot.agents.every((a) => a.directoryBranch === "left-only") ===
-      true,
-  );
+  await until(() => l?.details[aid]?.directoryBranch === "left-only");
+  for (const agent of [a, shared])
+    expect(sessionView(left.app, agent.id)?.directoryBranch).toBe("left-only");
   expect(l!.details[aid].directoryBranch).toBe("left-only");
   expect(r!.details[bid].directoryBranch).toBe("fixture-main");
   expect(Object.keys(l!.details)).toEqual([aid]);
@@ -157,44 +156,26 @@ test("execution Peer branch updates traverse real Chord, isolate same-name peers
   await until(() => l?.details[aid]?.directoryBranch === "after-failure");
   expect(Object.keys(l!.details)).toEqual([aid]);
   const token = left.runtime.agents.get(a.id)!.token;
-  await left.app.tool(token, "worker_start", {
-    project: "alias",
-    title: "Shared",
-    spec: "fixture",
-    message: "work",
-  });
-  await left.app.tool(token, "worker_start", {
-    project: "same",
-    title: "Different directory same branch",
-    spec: "fixture",
-    message: "work",
-  });
-  await left.app.tool(token, "worker_start", {
-    project: "tree",
-    title: "Worktree",
-    spec: "fixture",
-    message: "work",
-  });
+  const start = async (project: string, title: string) => {
+    const worker = (await left.app.tool(token, "worker_start", {
+      project,
+      title,
+      spec: "fixture",
+      message: "work",
+    })) as { id: string };
+    return worker.id;
+  };
+  const alias = await start("alias", "Shared");
+  const same = await start("same", "Different directory same branch");
+  const tree = await start("tree", "Worktree");
   await until(
-    () =>
-      l?.snapshot.agents.find((a) => a.title === "Worktree")
-        ?.directoryBranch === "worktree-branch",
+    () => sessionView(left.app, tree)?.directoryBranch === "worktree-branch",
   );
-  expect(
-    l!.snapshot.agents.find((a) => a.title === "Shared")!.directoryBranch,
-  ).toBeUndefined();
-  expect(
-    l!.snapshot.agents.find(
-      (a) => a.title === "Different directory same branch",
-    )!.directoryBranch,
-  ).toBe("fixture-main");
+  expect(sessionView(left.app, alias)!.directoryBranch).toBeUndefined();
+  expect(sessionView(left.app, same)?.directoryBranch).toBe("fixture-main");
   fixtureGit(left.repo, "switch", "fixture-main");
   await until(() => l?.details[aid]?.directoryBranch === "fixture-main");
-  expect(
-    l!.snapshot.agents.find(
-      (a) => a.title === "Different directory same branch",
-    )!.directoryBranch,
-  ).toBe("fixture-main");
+  expect(sessionView(left.app, same)?.directoryBranch).toBe("fixture-main");
   const db = new Database(join(left.directory, "workspace.sqlite"), {
     readonly: true,
   });

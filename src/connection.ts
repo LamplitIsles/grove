@@ -1,5 +1,4 @@
-import { readingCache } from "./api";
-import type { Agent, Detail, Host, Snapshot, Settings } from "./contracts";
+import type { Host, Settings } from "./contracts";
 import { openGrove, type GroveClient } from "./chord-client";
 import { settingsSchema, type Method, type View } from "./chord-contract";
 import { z } from "zod";
@@ -21,10 +20,10 @@ export function readPreference<T>(key: string, fallback: T): T {
     return fallback;
   }
 }
-// Only optional UI preferences use this seam; required journals keep writeDevice.
+// Only optional UI preferences may ignore storage failures.
 export function writePreference(key: string, value: unknown) {
   try {
-    readingCache.writeDevice(`${prefix}/${key}`, JSON.stringify(value));
+    localStorage.setItem(`${prefix}/${key}`, JSON.stringify(value));
   } catch {
     /* The owning UI keeps its current in-memory state. */
   }
@@ -107,7 +106,6 @@ export const preferences = {
 type Link = {
   config: { id: string; name: string };
   host: Host;
-  agents: Agent[];
   client?: GroveClient;
   socket?: WebSocket;
   generation: number;
@@ -119,27 +117,22 @@ export class LocalConnection {
   entryId = "";
   private link?: Link;
   private disposed = false;
-  private revision = 0;
   private selected: string | null = null;
-  private details: Record<string, Detail> = {};
+  private details: View["details"] = {};
   private users: View["users"];
   constructor(
-    private changed: (view: View) => void,
+    private changed: (view: {
+      entryId: string;
+      hosts: Host[];
+      details: View["details"];
+      users: View["users"];
+    }) => void,
     private offline: (id: string, revoked: boolean) => void,
   ) {}
-  snapshot(): Snapshot {
-    return {
-      entryId: this.entryId,
-      revision: this.revision,
-      settings: preferences.settings,
-      hosts: this.link ? [{ ...this.link.host }] : [],
-      agents: this.link?.agents ?? [],
-    };
-  }
   private publish() {
-    this.revision++;
     this.changed({
-      snapshot: this.snapshot(),
+      entryId: this.entryId,
+      hosts: this.link ? [{ ...this.link.host }] : [],
       details: { ...this.details },
       users: this.users,
     });
@@ -177,11 +170,6 @@ export class LocalConnection {
     this.publish();
   }
   private add(config: { id: string; name: string }) {
-    const raw = readingCache.readPeerSnapshot(config.id);
-    const stored = {
-      agents: raw.agents.filter((a) => a.hostId === config.id),
-      lastSeen: Number.isFinite(raw.lastSeen) ? raw.lastSeen : undefined,
-    };
     const link: Link = {
       config,
       host: {
@@ -189,9 +177,11 @@ export class LocalConnection {
         name: config.name,
         url: location.origin,
         connected: false,
-        lastSeen: stored.lastSeen,
+        lastSeen: readPreference<number | undefined>(
+          `last-seen/${config.id}`,
+          undefined,
+        ),
       },
-      agents: stored.agents,
       generation: 0,
     };
     this.link = link;
@@ -218,8 +208,7 @@ export class LocalConnection {
       clearInterval(link.probe);
       link.client = undefined;
       link.host.connected = false;
-      // Selected details are retained by the reading cache, but a reconnect
-      // must receive a fresh subscription before queued actions are enabled.
+      // A reconnect needs a fresh detail before commands become available.
       for (const id of Object.keys(this.details))
         if (id.startsWith(link.config.id + ":")) delete this.details[id];
       link.host.error = "Instance disconnected. Reconnecting automatically.";
@@ -235,26 +224,16 @@ export class LocalConnection {
           if (closed || this.disposed || generation !== link.generation) return;
           if (
             view.snapshot.entryId !== link.config.id ||
-            view.snapshot.agents.some((a) => a.hostId !== link.config.id)
+            Object.values(view.details).some((a) => a.hostId !== link.config.id)
           ) {
             link.host.error = "Instance identity changed";
             socket.close(1008, "Instance identity changed");
             return;
           }
-          link.agents = view.snapshot.agents;
           this.users = view.users;
-          const active = new Set(link.agents.map((a) => a.id));
-          for (const id of Object.keys(this.details))
-            if (id.startsWith(link.config.id + ":") && !active.has(id))
-              delete this.details[id];
-          for (const [id, detail] of Object.entries(view.details))
-            if (active.has(id)) this.details[id] = detail;
+          this.details = view.details;
           link.host.lastSeen = Date.now();
-          readingCache.savePeerSnapshot(
-            link.config.id,
-            link.agents,
-            link.host.lastSeen,
-          );
+          writePreference(`last-seen/${link.config.id}`, link.host.lastSeen);
           this.publish();
         },
         offline,

@@ -107,6 +107,12 @@ test("real App consumes three event types, silences collaboration and retains re
     });
   });
   await page.goto(origin);
+  await page
+    .getByRole("button", {
+      name: "Open Streaming voice input Orc",
+      exact: true,
+    })
+    .click();
   const composer = page.getByRole("textbox", {
     name: "Message Orc",
     exact: true,
@@ -215,6 +221,7 @@ test("real App consumes three event types, silences collaboration and retains re
   await question("new-batch", ["New first question", "New second question"]);
   await settle(page);
   await count(3);
+  await page.getByRole("button", { name: "3 pending questions" }).click();
   await expect(
     page.getByText("Old pending question", { exact: true }).first(),
   ).toBeVisible();
@@ -269,6 +276,9 @@ test("real App consumes three event types, silences collaboration and retains re
   await settle(page);
   await count(5);
   console.log("event observations", JSON.stringify(await notices(page)));
+  await page
+    .getByRole("button", { name: "Collapse questions", exact: true })
+    .click();
   await page.reload();
   await expect(
     page.getByRole("heading", { name: "Streaming voice input", exact: true }),
@@ -317,9 +327,6 @@ test("real App consumes three event types, silences collaboration and retains re
   await settle(page);
   await count(1);
   console.log("internal question: one authorized report, no user notification");
-  await page
-    .getByRole("button", { name: "Collapse questions", exact: true })
-    .click();
   await expect(composer).toHaveValue("Keep my unsent draft");
   for (const mode of ["denied", "unsupported", "constructor-error"]) {
     await page.evaluate((mode) => {

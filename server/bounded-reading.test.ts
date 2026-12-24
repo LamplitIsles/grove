@@ -12,7 +12,7 @@ import {
   memberPresetsFixtureSync,
 } from "./testing";
 import { servePeer } from "./http";
-import { timelineView, untilTimeline } from "./timeline-testing";
+import { sessionView, timelineView, untilTimeline } from "./timeline-testing";
 import { openGrove, MAX_FRAME } from "../src/chord-client";
 import { socketWithHeaders } from "./socket-testing";
 import { PAGE_BYTES } from "./conversation-reading";
@@ -1042,9 +1042,7 @@ test("browser recovery filters member statuses without losing non-member pages o
   await client.call("select", { ids: [agentId] });
   await until(() => !!view?.details[agentId]);
   expect(view!.details[agentId].recoveryCount).toBe(107);
-  expect(
-    view!.snapshot.agents.find((a) => a.id === agentId)?.recoveryCount,
-  ).toBe(107);
+  expect(sessionView(f.app, orc.id)?.recoveryCount).toBe(107);
   f.app.startTimeline();
   await untilTimeline(() => timelineView(f.app, worker.id).status === "ready");
   const memberPage = timelineView(f.app, worker.id);

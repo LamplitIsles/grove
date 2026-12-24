@@ -6,7 +6,7 @@
   import { Plus, MessagesSquare, Hammer, Bug, ClipboardCheck, RotateCcw, Telescope, X, ArrowUp, Square, Sparkles, ListPlus, FileIcon, ImageIcon } from '@lucide/svelte';
   import { composerKey, pendingEntries, pendingKey as operationKey, type PendingQueue } from "./queue-journal";
   import type { QueueProgress } from "./queue-contract";
-  import { readingCache, connection, reserveSubmission } from './api';
+  import { connection, reserveSubmission } from './api';
   import { Mic, LoaderCircle } from '@lucide/svelte';
   import { canCaptureVoice, VoiceRecordingController, type VoiceRecordingStatus } from './voice-input';
   import { getAttachmentDrafts, attachmentError, attachmentKind, discardAttachments, fileSize, imagePreview, uploadAttachments, type AttachmentDraft, type AttachmentDraftState, type AttachmentRefs } from './attachments';
@@ -207,7 +207,7 @@
     const value = text;
     composerDraft?.update(value);
     if(!draftReadable)return; // Never overwrite an unreadable stored draft with the display fallback.
-    try { readingCache.writeDevice(composerKey(queueUser,agentId), text); }
+    try { localStorage.setItem(composerKey(queueUser,agentId), text); }
     catch(e) { untrack(() => updateDraft(agentId, { notice: (e as Error).message })); }
   });
   async function restoreInput() { await tick(); input?.focus(); input?.setSelectionRange(insertion.start,insertion.end); }
@@ -235,7 +235,7 @@
   function resetDraft(owner: string, value: string) {
     const textKey = composerKey(queueUser,owner);
     if ((localStorage.getItem(textKey) ?? "") === value)
-      readingCache.writeDevice(textKey, "");
+      localStorage.setItem(textKey, "");
     updateDraft(owner, { items: [] });
     if (active) text = "";
     else window.dispatchEvent(new CustomEvent("grove-composer-text-cleared", { detail: { userId: queueUser, agentId: owner, text: value } }));
@@ -291,7 +291,7 @@
   }
   function acceptPending(pending: PendingQueue, owner: string, progress: QueueProgress) {
     if (!active || agentId !== owner || !awaitingReceipt(pending.id)) return;
-    readingCache.writeDevice(pendingKey(pending.id), JSON.stringify({...pending,progress}));
+    localStorage.setItem(pendingKey(pending.id), JSON.stringify({...pending,progress}));
     // The old selection is gone after reload. Allow clearing its original text
     // only if the user has not attached a new file or changed either text copy.
     const textKey = composerKey(queueUser,owner);
@@ -303,7 +303,7 @@
   }
   function failPending(pending: PendingQueue, error: string) {
     if (!awaitingReceipt(pending.id)) return;
-    readingCache.writeDevice(pendingKey(pending.id), JSON.stringify({ ...pending, error }));
+    localStorage.setItem(pendingKey(pending.id), JSON.stringify({ ...pending, error }));
     syncPending(agentId);
   }
   function discardFailed(pending: PendingQueue) {
@@ -324,7 +324,7 @@
       const refs = await prepare(owner, id, value, "follow_up", frozen, controller);
       if (controller.signal.aborted) return;
       const pending: PendingQueue = { userId:queueUser, id, text: value, attachmentIds: frozen.map(item => item.id), ...refs };
-      readingCache.writeDevice(pendingKey(id), JSON.stringify(pending));
+      localStorage.setItem(pendingKey(id), JSON.stringify(pending));
       journalled = true;
       syncPending(owner);
       updateDraft(owner, { transfer: { controller } });

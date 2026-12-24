@@ -1,3 +1,4 @@
+import { sessionView } from "./timeline-testing";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +28,7 @@ import {
 } from "../src/chord-client";
 import type { Detail } from "../src/contracts";
 import {
+  type QueueProgress,
   enqueueFollowUpResultSchema,
   lookupFollowUpResultSchema,
 } from "../src/queue-contract";
@@ -183,6 +185,132 @@ async function reserve(
     await client.call<{ operationId: string }>("reserveSubmission", { id })
   ).operationId;
 }
+test("raw Chord frames contain metadata and only the selected detail without reading the session list", async () => {
+  const f = fixture();
+  const selected = await f.app.createOrc("alpha");
+  const other = await f.app.createOrc("beta");
+  const id = qualify(f.service.identity.id, selected.id);
+  const snapshot = spyOn(f.app, "snapshot");
+  const detail = spyOn(f.service, "detailSnapshot");
+  const socket = socketWithHeaders(
+    f.origin.replace("http:", "ws:") + "/api/socket",
+    { Origin: f.origin },
+  );
+  const frames: string[] = [];
+  socket.addEventListener("message", (event) => frames.push(event.data));
+  let view: View | undefined;
+  const client = await openGrove(
+    socket,
+    (v) => (view = v),
+    () => {},
+  );
+  cleanups.push(() => client.close());
+  await until(() => !!view);
+  expect(view!.snapshot).toMatchObject({
+    entryId: f.service.identity.id,
+    hosts: [{ id: f.service.identity.id, connected: true }],
+  });
+  expect(view!.details).toEqual({});
+  await client.call("select", { ids: [id] });
+  await until(() => !!view?.details[id]);
+  detail.mockClear();
+  await f.app.rename(other.id, "unselected update");
+  await client.call("identity", {});
+  expect(detail).not.toHaveBeenCalled();
+  await f.app.rename(selected.id, "selected update");
+  await until(() => view?.details[id]?.title === "selected update");
+  const wire = frames.join("\n");
+  expect(wire).toContain("selected update");
+  expect(wire).not.toContain('"agents"');
+  expect(wire).not.toContain(other.id);
+  expect(snapshot).not.toHaveBeenCalled();
+  await client.call("select", { ids: [] });
+  await until(() => !!view && !Object.keys(view.details).length);
+  detail.mockClear();
+  await f.app.rename(selected.id, "after deselect");
+  await client.call("identity", {});
+  expect(detail).not.toHaveBeenCalled();
+});
+
+test("selected Chord details and delayed send replies pair state with their committed progress", async () => {
+  const f = fixture();
+  const agent = await f.app.createOrc("alpha");
+  const id = qualify(f.service.identity.id, agent.id);
+  type WireDetail = Pick<Detail, "state" | "turnId"> & {
+    queueProgress: QueueProgress;
+  };
+  const frames: WireDetail[] = [];
+  const socket = socketWithHeaders(
+    f.origin.replace("http:", "ws:") + "/api/socket",
+    { Origin: f.origin },
+  );
+  socket.addEventListener("message", (event) => {
+    JSON.parse(event.data, (_key, value) => {
+      if (value?.details?.[id]) frames.push(value.details[id]);
+      return value;
+    });
+  });
+  const client = await openGrove(
+    socket,
+    () => {},
+    () => {},
+  );
+  cleanups.push(() => client.close());
+  await client.call("select", { ids: [id] });
+  await until(() => frames.length > 0);
+  expect(frames.at(-1)).toMatchObject({
+    state: "idle",
+    queueProgress: f.app.store.queueProgress(),
+  });
+  const submit = async (text: string) =>
+    client.call<WireDetail>("send", {
+      id,
+      text,
+      operationId: await reserve(client, id),
+    });
+  const first = await submit("first");
+  expect(first).toMatchObject({
+    state: "working",
+    queueProgress: f.app.store.queueProgress(),
+  });
+  await until(() => frames.at(-1)?.turnId === first.turnId);
+  const gate = Promise.withResolvers<void>();
+  const admitted = Promise.withResolvers<void>();
+  const send = f.service.send.bind(f.service);
+  f.service.send = async (...args) => {
+    const result = await send(...args);
+    admitted.resolve();
+    await gate.promise;
+    return result;
+  };
+  const delayed = submit("second");
+  try {
+    await admitted.promise;
+    f.runtime.emit(agent.id, {
+      type: "completed",
+      turnId: first.turnId!,
+      status: "completed",
+    });
+    await until(() => frames.at(-1)?.state === "idle");
+    gate.resolve();
+    const completed = await delayed;
+    expect(completed).toMatchObject({
+      state: "idle",
+      queueProgress: f.app.store.queueProgress(),
+    });
+    const { generation } = f.app.store.queueProgress();
+    for (const detail of [...frames, first, completed]) {
+      expect(detail.queueProgress.generation).toBe(generation);
+      const summary = sessionView(f.app, agent.id, detail.queueProgress.head);
+      expect(summary?.state).toBe(detail.state);
+      expect(summary?.turnId).toBe(detail.turnId);
+    }
+    expect(f.runtime.inputs.map((i) => i.text)).toEqual(["first", "second"]);
+  } finally {
+    gate.resolve();
+  }
+});
+
 test("#5335 a held send does not block the next reservation or reorder native inputs", async () => {
   const f = fixture("ordered");
   const agent = await f.app.createOrc("alpha");
@@ -501,9 +629,10 @@ test("independent clients share the durable FIFO and observe pending counts with
   expect(new Set(order)).toEqual(new Set(["left", "right"]));
   await until(
     () =>
-      left?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 2 &&
-      right?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 2,
+      left?.details[id]?.followUpCount === 2 &&
+      right?.details[id]?.followUpCount === 2,
   );
+  expect(sessionView(f.app, agent.id)?.followUpCount).toBe(2);
   expect(left?.details[id]?.followUpCount).toBe(2);
   expect(right?.details[id]?.followUpCount).toBe(2);
   expect(left?.details[id]).not.toHaveProperty("followUps");
@@ -526,9 +655,10 @@ test("independent clients share the durable FIFO and observe pending counts with
   );
   await until(
     () =>
-      left?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 1 &&
-      right?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 1,
+      left?.details[id]?.followUpCount === 1 &&
+      right?.details[id]?.followUpCount === 1,
   );
+  expect(sessionView(f.app, agent.id)?.followUpCount).toBe(1);
   f.runtime.sendOverride = undefined;
   f.runtime.emit(agent.id, {
     type: "completed",
@@ -540,9 +670,10 @@ test("independent clients share the durable FIFO and observe pending counts with
   );
   await until(
     () =>
-      left?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 0 &&
-      right?.snapshot.agents.find((a) => a.id === id)?.followUpCount === 0,
+      left?.details[id]?.followUpCount === 0 &&
+      right?.details[id]?.followUpCount === 0,
   );
+  expect(sessionView(f.app, agent.id)?.followUpCount).toBe(0);
   const completed = lookupFollowUpResultSchema.parse(
     await l.call("lookupFollowUp", { id, operationId: order[1] }),
   );
@@ -1336,9 +1467,9 @@ test("disconnect releases observation while an admitted send completes once", as
   const id = qualify(f.service.identity.id, agent.id);
   const subscribe = f.service.subscribe.bind(f.service);
   let observers = 0;
-  f.service.subscribe = (listener) => {
+  f.service.subscribe = (listener, selected) => {
     observers++;
-    const off = subscribe(listener);
+    const off = subscribe(listener, selected);
     return () => {
       observers--;
       return off();
@@ -1352,6 +1483,8 @@ test("disconnect releases observation while an admitted send completes once", as
     () => offline++,
   );
   try {
+    expect(observers).toBe(0);
+    await client.call("select", { ids: [id] });
     expect(observers).toBe(1);
     const disconnectOp = await reserve(client, id);
     const pending = client

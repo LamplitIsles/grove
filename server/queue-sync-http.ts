@@ -16,7 +16,10 @@ export async function queueSyncHttp(
     return respond({ error: "wrong_origin" }, 403);
   if (request.method !== "GET") return respond({ error: "method_denied" }, 405);
   if (!auth) return respond({ error: "authentication_required" }, 401);
+  const store = service.workspace.store;
+  const unavailable = () => respond({ error: "unavailable" }, 503);
   const human = await auth.session(request.headers);
+  if (store.closed.aborted) return unavailable();
   if (!human) return respond({ error: "authentication_required" }, 401);
   const url = new URL(request.url);
   if (
@@ -36,7 +39,6 @@ export async function queueSyncHttp(
     !["0", "1"].includes(wait)
   )
     return respond({ error: "invalid_cursor" }, 400);
-  const store = service.workspace.store;
   const progress = store.queueProgress();
   const instanceId = service.identity.id;
   const binding = [
@@ -68,8 +70,8 @@ export async function queueSyncHttp(
       wake();
     }
   });
-  const abort = () => wake();
-  request.signal.addEventListener("abort", abort, { once: true });
+  const signal = AbortSignal.any([request.signal, store.closed]);
+  signal.addEventListener("abort", wake, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const active = async (): Promise<HumanSession | Response> => {
     if (revoked) return respond({ error: "session_revoked" }, 401);
@@ -109,8 +111,10 @@ export async function queueSyncHttp(
       );
       await pending;
     }
+    if (store.closed.aborted) return unavailable();
     if (request.signal.aborted) return respond({ error: "cancelled" }, 408);
     const session = await active();
+    if (store.closed.aborted) return unavailable();
     if (session instanceof Response) return session;
     const latest = store.queueProgress();
     if (latest.generation !== progress.generation)
@@ -127,24 +131,35 @@ export async function queueSyncHttp(
         sequence,
         sessionId: qualify(instanceId, sessionId),
         change:
-          "timeline" in change && change.timeline
+          "session" in change && change.session
             ? {
-                timeline: {
-                  ...change.timeline,
-                  upsert: change.timeline.upsert.map((row) => ({
-                    ...row,
-                    item: service.qualifyMessage(row.item),
-                  })),
+                session: {
+                  ...change.session,
+                  id: qualify(instanceId, sessionId),
+                  ownerId: change.session.ownerId
+                    ? qualify(instanceId, change.session.ownerId)
+                    : undefined,
+                  hostId: instanceId,
                 },
               }
-            : change,
+            : "timeline" in change && change.timeline
+              ? {
+                  timeline: {
+                    ...change.timeline,
+                    upsert: change.timeline.upsert.map((row) => ({
+                      ...row,
+                      item: service.qualifyMessage(row.item),
+                    })),
+                  },
+                }
+              : change,
       })),
       hasMore: (events.at(-1)?.sequence ?? after) < latest.head,
     };
     return respond(page);
   } finally {
     if (timer) clearTimeout(timer);
-    request.signal.removeEventListener("abort", abort);
+    signal.removeEventListener("abort", wake);
     unbind();
     unsubscribeTimeline();
     unobserve();

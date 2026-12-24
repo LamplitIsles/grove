@@ -1,5 +1,5 @@
 import { Events, makeSchema, Schema, State } from "@livestore/livestore";
-import { queueChangeSchema } from "./queue-contract";
+import { queueChangeSchema, sessionChangeSchema } from "./queue-contract";
 import { timelineChangeSchema } from "./timeline-contract";
 
 const eventArgs = Schema.Struct({
@@ -12,7 +12,19 @@ const timelineChanged = Events.synced({
   name: "v1.TimelineChanged",
   schema: eventArgs,
 });
+const sessionChanged = Events.synced({
+  name: "v1.SessionChanged",
+  schema: eventArgs,
+});
 const sqlite = State.SQLite;
+export const openSessions = sqlite.table({
+  name: "open_sessions",
+  columns: {
+    sessionId: sqlite.text({ primaryKey: true }),
+    position: sqlite.integer(),
+    summary: sqlite.text(),
+  },
+});
 export const entries = sqlite.table({
   name: "queue_items",
   columns: {
@@ -69,11 +81,12 @@ export const progress = sqlite.table({
 });
 const advance = (sequence: number) =>
   progress.insert({ id: 1, sequence }).onConflict("id", "replace");
-const events = { changed, timelineChanged };
+const events = { changed, timelineChanged, sessionChanged };
 export const queueSchema = makeSchema({
   events,
   state: sqlite.makeState({
     tables: {
+      openSessions,
       entries,
       sessions,
       timelineItems,
@@ -82,6 +95,23 @@ export const queueSchema = makeSchema({
       progress,
     },
     materializers: sqlite.materializers(events, {
+      "v1.SessionChanged": ({ sequence, sessionId, change }) => {
+        const { session } = sessionChangeSchema.parse(change);
+        if (!session)
+          return [
+            openSessions.delete().where({ sessionId }),
+            advance(sequence),
+          ];
+        const { position, ...summary } = session;
+        if (summary.id !== sessionId)
+          throw new Error("Session identity mismatch");
+        return [
+          openSessions
+            .insert({ sessionId, position, summary: JSON.stringify(summary) })
+            .onConflict("sessionId", "replace"),
+          advance(sequence),
+        ];
+      },
       "v1.TimelineChanged": ({ sequence, sessionId, change }) => {
         const { timeline } = timelineChangeSchema.parse(change);
         if (!timeline)

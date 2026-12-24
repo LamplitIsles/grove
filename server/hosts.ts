@@ -146,14 +146,19 @@ export class HostService {
   previewDirectory(id: string) {
     return this.workspace.previewDirectory(this.raw(id));
   }
-  subscribe(f: () => void) {
-    return this.workspace.subscribe(f);
+  subscribe(f: () => void, id?: string) {
+    return this.workspace.subscribe(f, id ? this.raw(id) : undefined);
+  }
+  snapshotMetadata(): Omit<Snapshot, "agents"> {
+    return {
+      ...this.workspace.snapshotMetadata(),
+      entryId: this.identity.id,
+      hosts: [this.local()],
+    };
   }
   snapshot(): Snapshot {
     return {
-      ...this.workspace.snapshot(),
-      entryId: this.identity.id,
-      hosts: [this.local()],
+      ...this.snapshotMetadata(),
       agents: this.workspace.snapshot().agents.map((a) =>
         qualified(this.local(), {
           ...a,

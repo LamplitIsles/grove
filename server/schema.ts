@@ -8,6 +8,7 @@ import {
   uniqueIndex,
   customType,
 } from "drizzle-orm/sqlite-core";
+import type { SessionChange } from "../src/queue-contract";
 import type { TimelineChange } from "../src/timeline-contract";
 import type { Agent, Delivery, Project, Question } from "../src/contracts";
 import type {
@@ -296,7 +297,7 @@ export type QueueChange = {
 };
 
 // A null timeline clears the projection while preserving the shared cursor.
-export type WorkspaceChange = QueueChange | TimelineChange;
+export type WorkspaceChange = QueueChange | TimelineChange | SessionChange;
 
 export const queueEvents = sqliteTable(
   "queue_events",

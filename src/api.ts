@@ -1,4 +1,3 @@
-import { ReadingCache } from "./reading-cache";
 import type { LocalConnection } from "./connection";
 import { routeCall } from "./chord-contract";
 let client: LocalConnection | undefined;
@@ -23,10 +22,21 @@ export async function reserveSubmission(id: string): Promise<string> {
   return value.operationId;
 }
 export const storagePrefix = `flickgrove/${location.origin}`;
-export const readingCache = new ReadingCache(localStorage, storagePrefix);
+// Retired shared copies must not retain session data across accounts.
+try {
+  for (const key of Object.keys(localStorage)) {
+    if (
+      key === storagePrefix + "/snapshot" ||
+      key.startsWith(storagePrefix + "/peer-cache/") ||
+      key.startsWith(storagePrefix + "/detail/")
+    )
+      localStorage.removeItem(key);
+  }
+} catch {
+  // Required writes still surface storage failures to their callers.
+}
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   if (!client) throw new Error("Connection offline. Outcome unknown.");
-  if (path === "/snapshot") return client.snapshot() as T;
   const call = routeCall(path, body);
   return client.call<T>(call.member, call.input);
 }

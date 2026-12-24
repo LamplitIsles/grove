@@ -996,7 +996,7 @@ const server = Bun.serve({
         } | null;
         executionViews?: Array<{
           id: string;
-          state: "idle" | "working" | null;
+          state: "idle" | "working" | "stopping" | null;
           interrupted?: boolean;
           keepState?: boolean;
         }>;
@@ -1162,6 +1162,8 @@ const server = Bun.serve({
               id: string;
               state: string;
               turnEnded?: boolean;
+              turnId?: string;
+              stop?: { status: "pending"; turnId: string };
               error?: string;
               threadId?: string;
             }>;
@@ -1177,11 +1179,16 @@ const server = Bun.serve({
             throw new Error("Fixture needs a loaded thread");
           if (!item.keepState) {
             agent.state = "error";
+            delete agent.stop;
             agent.turnEnded = false;
             agent.error =
               "App-server disconnected. Send a message to resume the thread.";
           }
-          if (item.state === null) app.currentExecutions.delete(item.id);
+          if (item.state === "stopping") {
+            agent.state = "stopping";
+            agent.stop = { status: "pending", turnId: agent.turnId! };
+            app.currentExecutions.delete(item.id);
+          } else if (item.state === null) app.currentExecutions.delete(item.id);
           else {
             app.currentExecutions.set(item.id, {
               handle,

@@ -1,3 +1,4 @@
+import type { SessionChange } from "../src/queue-contract";
 import type { Workspace } from "./workspace";
 import type { TimelineChange } from "../src/timeline-contract";
 
@@ -33,4 +34,13 @@ export async function untilTimeline(check: () => boolean) {
     await Bun.sleep(5);
   }
   throw Error("Timeline did not converge");
+}
+
+export function sessionView(app: Workspace, id: string, through = Infinity) {
+  let session: SessionChange["session"] = null;
+  for (const { sequence, change } of app.store.queueEventsFor([id])) {
+    if (sequence > through) break;
+    if ("session" in change) session = change.session;
+  }
+  return session;
 }

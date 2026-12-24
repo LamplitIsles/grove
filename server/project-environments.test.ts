@@ -30,7 +30,7 @@ import { HostService } from "./hosts";
 import { filePreview, PREVIEW_TTL } from "./file-preview";
 import { DeliveryRejected } from "./runtime";
 import { CodexRuntime } from "./codex";
-import { viewSchema, jsonValue } from "../src/chord-contract";
+import { sessionView } from "./timeline-testing";
 import { fileURLToPath } from "node:url";
 import type { RuntimeAgent, RuntimeEvent } from "./runtime";
 
@@ -288,12 +288,7 @@ test("same aliases/paths remain isolated through delegation, history, restart an
   const remote = await f.app.createOrc("mac:same", f.settings);
   expect(local.project.path).toBe(remote.project.path);
   expect(remote.project.environment).toEqual(f.binding);
-  const wire = viewSchema.parse(
-    jsonValue({ snapshot: f.service.snapshot(), details: {} }),
-  );
-  const wireProject = wire.snapshot.agents.find((a) =>
-    a.id.endsWith(":" + remote.id),
-  )!.project;
+  const wireProject = sessionView(f.app, remote.id)!.project;
   expect(wireProject.owner).toBe("owner");
   expect(wireProject.environment).toEqual(f.binding);
   expect(

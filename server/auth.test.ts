@@ -1,3 +1,4 @@
+import { queueSyncPageSchema } from "../src/queue-contract";
 import { test, expect, spyOn } from "bun:test";
 import {
   chmodSync,
@@ -1411,18 +1412,22 @@ test("authenticated connections receive the registered user list after registrat
         return (
           c.users?.find((u) => u.id === user.id)?.name === "Alicia" &&
           detail?.deliveries.find((m) => m.id === profileOp)?.author?.name ===
-            "Alicia" &&
-          c.view?.snapshot.agents
-            .find((a) => a.id === id)
-            ?.participants?.some(
-              (p) =>
-                p.user.id === user.id &&
-                p.user.name === "Alicia" &&
-                p.user.color === selectedColor,
-            ) === true
+            "Alicia"
         );
       }),
     );
+    for (const cookie of [alice, bob]) {
+      const page = queueSyncPageSchema.parse(
+        await (await call("/api/queue-sync", undefined, [cookie])).json(),
+      );
+      expect(
+        page.events
+          .filter((e) => e.sessionId === id && "session" in e.change)
+          .at(-1)?.change,
+      ).toMatchObject({
+        session: { participants: [{ user }] },
+      });
+    }
     expect(
       first.view?.details[id]?.deliveries.find((d) => d.id === profileOp)
         ?.author,

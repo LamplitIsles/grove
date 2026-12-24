@@ -62,50 +62,35 @@ function connect(socket: ServerWebSocket<SocketData>) {
       detail,
       detail.role === "orc" ? app.browserRecoveryCount(detail.id) : undefined,
     );
-  const presentSnapshot = () => {
-    const snapshot = app.snapshot();
-    return {
-      ...snapshot,
-      agents: snapshot.agents.map((a) =>
-        a.role === "orc"
-          ? { ...a, recoveryCount: app.browserRecoveryCount(a.id) }
-          : a,
-      ),
-    };
-  };
+  // Read both synchronously. A send result may have been held while the turn ended.
+  const syncedDetail = (id: string) => ({
+    ...presentDetail(app.detailSnapshot(id)),
+    queueProgress: app.workspace.store.queueProgress(),
+  });
   const refresh = () => {
     dirty = true;
     return (refreshTask ??= (async () => {
       while (dirty && !disposed) {
         dirty = false;
         const gen = generation;
-        const ids = [...selection];
-        const details = Object.fromEntries(
-          (
-            await Promise.all(
-              ids.map(async (id) => {
-                try {
-                  return [id, presentDetail(await app.detail(id))] as const;
-                } catch {
-                  return null;
-                }
-              }),
-            )
-          ).filter((x) => x !== null),
-        );
-        if (disposed) return;
-        if (gen !== generation) {
-          dirty = true;
-          continue;
+        const id = selection[0];
+        const details: Record<string, ReturnType<typeof syncedDetail>> = {};
+        if (id) {
+          try {
+            details[id] = syncedDetail(id);
+          } catch {
+            // A selected session may have closed since the last publication.
+          }
         }
         const next = jsonValue({
-          snapshot: presentSnapshot(),
+          snapshot: app.snapshotMetadata(),
           details,
           ...users(),
         });
         if (view && JSON.stringify(view.value) !== JSON.stringify(next))
           await host.root((ctx) => {
-            if (!disposed && view) view.replace(ctx, next);
+            if (gen !== generation) dirty = true;
+            else if (!disposed && view) view.replace(ctx, next);
           });
       }
     })().finally(() => {
@@ -120,7 +105,7 @@ function connect(socket: ServerWebSocket<SocketData>) {
     view = self.state(
       "view",
       {},
-      jsonValue({ snapshot: presentSnapshot(), details: {}, ...users() }),
+      jsonValue({ snapshot: app.snapshotMetadata(), details: {}, ...users() }),
     );
     return {
       variant: "default" as const,
@@ -155,9 +140,14 @@ function connect(socket: ServerWebSocket<SocketData>) {
             if (gen === generation && !disposed) {
               selection = p.ids;
               unobserve();
-              unobserve = selection[0]
-                ? app.prioritizeTimeline(selection[0])
-                : () => {};
+              if (selection[0]) {
+                const leave = app.prioritizeTimeline(selection[0]);
+                const off = app.subscribe(requestRefresh, selection[0]);
+                unobserve = () => {
+                  off();
+                  leave();
+                };
+              } else unobserve = () => {};
               await refresh();
               for (const id of background) {
                 void app.reconcileSettings(id).catch(() => {});
@@ -226,6 +216,11 @@ function connect(socket: ServerWebSocket<SocketData>) {
             parsed,
             principal.userId,
           );
+          if (member === "send")
+            return {
+              ok: true,
+              value: jsonValue(syncedDetail((parsed as { id: string }).id)),
+            };
           const presented =
             result &&
             typeof result === "object" &&
@@ -264,13 +259,11 @@ function connect(socket: ServerWebSocket<SocketData>) {
       },
     };
   });
-  const off = app.subscribe(() => {
+  function requestRefresh() {
     void refresh().catch(() => socket.close(1011, "State unavailable"));
-  });
+  }
   const offUsers = socket.data.human
-    ? socket.data.auth?.onUsersChanged(() => {
-        void refresh().catch(() => socket.close(1011, "State unavailable"));
-      })
+    ? socket.data.auth?.onUsersChanged(requestRefresh)
     : undefined;
   // Bun's server socket is not a WHATWG WebSocket. This adapter preserves the
   // existing text-only, 2 MiB and backpressure boundaries around Chord's link.
@@ -315,7 +308,6 @@ function connect(socket: ServerWebSocket<SocketData>) {
     if (disposed) return;
     disposed = true;
     generation++;
-    off();
     offUsers?.();
     unobserve();
     for (const listener of events.get("close") ?? []) listener();

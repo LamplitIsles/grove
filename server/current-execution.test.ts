@@ -1,3 +1,4 @@
+import { sessionView } from "./timeline-testing";
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
@@ -351,6 +352,9 @@ test("a pending start invalidates an in-flight idle read; new B leaves A paused"
     await until(
       () => f.app.detail(owner.id).currentExecution?.state === "working",
     );
+    expect(sessionView(f.app, owner.id)?.currentExecution).toEqual({
+      state: "working",
+    });
     expect(f.app.detail(owner.id).followUpPaused).toBe(true);
     expect(f.app.lookupFollowUp(owner.id, "queued-a")?.status).toBe("waiting");
     expect(f.app.lookup(owner.id, "operation-original")).toBeNull();

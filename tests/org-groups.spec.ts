@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { createSession, openSidebar } from "./browser-actions";
 
 const origin = "http://127.0.0.1:14319";
@@ -135,6 +135,21 @@ for (const width of [1440, 390]) {
     });
     await settle("orc");
     await expect(root.getByRole("img", { name: "Idle" })).toBeVisible();
+    await expect(dots).toHaveCount(6);
+    await request.post(origin + "/fixture/change", {
+      data: {
+        executionViews: [{ id: "voice", state: "stopping", keepState: true }],
+      },
+    });
+    await root
+      .locator("..")
+      .getByRole("button", { name: "Expand Workers", exact: true })
+      .click();
+    await expect(
+      recent(page)
+        .locator('[data-agent-id$=":voice"]')
+        .getByRole("img", { name: "Stopping" }),
+    ).toBeVisible();
     await expect(dots).toHaveCount(6);
     await settle("voice");
     await expect(dots).toHaveCount(5);
@@ -611,4 +626,195 @@ test("session shortcuts skip folded Opened entries", async ({ page }) => {
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await page.keyboard.press("Space");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
+});
+
+test("sending lights only the sending page until the instance reports execution", async ({
+  page,
+  request,
+}) => {
+  await request.post(origin + "/fixture/reset", {
+    data: { mode: "org-groups-idle" },
+  });
+  await request.post(origin + "/fixture/change", {
+    data: { sendMode: "rejected" },
+  });
+  const held: (() => void)[] = [];
+  let blocking = false;
+  await page.routeWebSocket("**/api/socket", (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((raw) => {
+      const frame = JSON.parse(String(raw));
+      if (frame.t === "call" && frame.args?.member === "send") blocking = true;
+      if (blocking) held.push(() => server.send(raw));
+      else server.send(raw);
+    });
+  });
+  const observer = await page.context().newPage();
+  try {
+    await Promise.all([page.goto(origin), observer.goto(origin)]);
+    const dots = (p: Page) =>
+      organization(p, "guionai").locator(".organization-activity > span");
+    for (const p of [page, observer]) {
+      await expect(organization(p, "guionai")).toBeVisible();
+      await expect(dots(p)).toHaveCount(0);
+    }
+    await opened(page)
+      .getByRole("button", { name: "Open Streaming voice input Orc" })
+      .click();
+    const input = page.getByRole("textbox", {
+      name: "Message Orc",
+      exact: true,
+    });
+    await input.fill("Rejected first input");
+    await input.press("Enter");
+    await expect.poll(() => blocking).toBe(true);
+    await expect(dots(page)).toHaveCount(1);
+    await expect(dots(observer)).toHaveCount(0);
+    blocking = false;
+    for (const release of held.splice(0)) release();
+    await expect(page.locator(".failed-user")).toBeVisible();
+    await request.post(origin + "/fixture/change", {
+      data: { executionViews: [{ id: "orc", state: "idle", keepState: true }] },
+    });
+
+    await expect(dots(page)).toHaveCount(0);
+    await expect(dots(observer)).toHaveCount(0);
+  } finally {
+    await observer.close();
+  }
+});
+
+async function holdSessionSync(context: BrowserContext) {
+  let paused = false;
+  let held = false;
+  const resume = Promise.withResolvers<void>();
+  await context.route("**/api/queue-sync?*", async (route) => {
+    const response = await route.fetch({
+      headers: { ...route.request().headers(), origin },
+    });
+    if (paused) {
+      held = true;
+      await resume.promise;
+    }
+    await route.fulfill({ response });
+  });
+  return {
+    pause: () => {
+      paused = true;
+    },
+    held: () => held,
+    release: () => {
+      paused = false;
+      resume.resolve();
+    },
+    close: async () => {
+      resume.resolve();
+      await context.unrouteAll({ behavior: "ignoreErrors" });
+    },
+  };
+}
+
+for (const earlyIdle of [false, true])
+  test(`a confirmed turn keeps the dot and Recent until ${earlyIdle ? "an earlier idle update" : "the list catches up"}`, async ({
+    page,
+    context,
+    request,
+  }) => {
+    await request.post(origin + "/fixture/reset", {
+      data: { mode: "org-groups-idle" },
+    });
+    const gate = await holdSessionSync(context);
+    try {
+      await page.goto(origin);
+      const title = "Open Streaming voice input Orc";
+      await opened(page).getByRole("button", { name: title }).click();
+      const dots = organization(page, "guionai").locator(
+        ".organization-activity > span",
+      );
+      const input = page.getByRole("textbox", {
+        name: "Message Orc",
+        exact: true,
+      });
+      await input.fill("Start a confirmed turn");
+      await expect(dots).toHaveCount(0);
+      gate.pause();
+      await input.press("Enter");
+      await expect.poll(gate.held).toBe(true);
+      await expect(
+        page.getByRole("button", { name: "Stop Orc", exact: true }),
+      ).toBeEnabled();
+      await expect(dots).toHaveCount(1);
+      await expect(
+        recent(page).getByRole("button", { name: title }),
+      ).toBeVisible();
+      const idle = async () => {
+        await request.post(origin + "/fixture/change", {
+          data: {
+            executionViews: [{ id: "orc", state: "idle", keepState: true }],
+          },
+        });
+        await expect(dots).toHaveCount(0);
+      };
+      if (earlyIdle) await idle();
+      gate.release();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              Object.keys(localStorage).filter((key) =>
+                key.includes("/outgoing/"),
+              ).length,
+          ),
+        )
+        .toBe(0);
+      await expect(dots).toHaveCount(earlyIdle ? 0 : 1);
+      await expect(
+        recent(page).getByRole("button", { name: title }),
+      ).toBeVisible();
+      if (!earlyIdle) await idle();
+    } finally {
+      await gate.close();
+    }
+  });
+
+test("search and Recent agree after a rename during a sync interruption", async ({
+  page,
+  context,
+  browser,
+}) => {
+  const gate = await holdSessionSync(context);
+  await page.goto(origin);
+  const peer = await browser.newPage();
+  try {
+    await peer.goto(origin);
+    const title = "Streaming voice input";
+    await recent(page)
+      .getByRole("button", { name: "Open " + title + " Orc" })
+      .click();
+    await recent(peer)
+      .getByRole("button", { name: "Open " + title + " Orc" })
+      .click();
+    gate.pause();
+    const search = page.getByRole("searchbox", { name: "Search Orc titles" });
+    await search.fill("voice");
+    const results = page.getByRole("region", { name: "Matching sessions" });
+    await expect(results).toContainText(title);
+    await peer.getByRole("button", { name: "Edit title" }).click();
+    const edit = peer.locator(".title-editor input");
+    await edit.fill("Voice replacement");
+    await edit.press("Enter");
+    await expect(recent(peer)).toContainText("Voice replacement");
+    await expect(results).toContainText(title);
+    gate.release();
+    await expect(results).toContainText("Voice replacement", {
+      timeout: 15000,
+    });
+    await expect(results.getByRole("button")).toHaveCount(1);
+    await search.fill("");
+    await expect(recent(page)).toContainText("Voice replacement");
+    await expect(recent(page)).not.toContainText(title);
+  } finally {
+    await gate.close();
+    await peer.close();
+  }
 });

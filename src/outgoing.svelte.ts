@@ -1,4 +1,3 @@
-import { readingCache } from "./api";
 import type { AttachmentRefs } from "./attachments";
 import { z } from "zod";
 import type { Detail, Answer, Message } from "./contracts";
@@ -142,7 +141,7 @@ function persist(o: Outgoing) {
     /* A malformed record supplies no receipt. */
   }
   try {
-    readingCache.writeDevice(
+    localStorage.setItem(
       key(o),
       JSON.stringify({ ...o, status: journalStatus(o.status) }),
     );
@@ -243,7 +242,7 @@ function rememberAccepted(agentId: string, id: string) {
   const key = `flickgrove/${location.origin}/accepted/${encodeURIComponent(agentId)}/${encodeURIComponent(id)}`;
   confirmed.add(key);
   try {
-    readingCache.writeDevice(key, "true");
+    localStorage.setItem(key, "true");
   } catch {
     /* The owner receipt is still authoritative in this page. */
   }
@@ -513,7 +512,7 @@ export function forgetLegacyPending(agentId: string, id: string) {
     !["sending", "uncertain"].includes(stored.status)
   )
     throw new Error("This submission is no longer awaiting confirmation");
-  readingCache.writeDevice(
+  localStorage.setItem(
     dismissalKey(agentId, id),
     JSON.stringify({
       questionIds: stored.answers?.map((answer) => answer.questionId) ?? [],
@@ -545,7 +544,7 @@ export function dismissPendingAnswer(
     forgetLegacyPending(agentId, delivery.id);
     return;
   }
-  readingCache.writeDevice(
+  localStorage.setItem(
     dismissalKey(agentId, delivery.id),
     JSON.stringify({ questionIds: delivery.questionIds }),
   );
@@ -578,7 +577,7 @@ export function rememberCloseRecovery(
 ) {
   const intent = closeIntent.parse({ agentId, unknownOperationIds });
   // Failure must prevent the close mutation: recovery has to survive a reload first.
-  readingCache.writeDevice(
+  localStorage.setItem(
     closePrefix + encodeURIComponent(agentId),
     JSON.stringify(intent),
   );

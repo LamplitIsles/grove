@@ -149,7 +149,7 @@ test("completed follow-up stays out of the queue after an unrelated report becom
     .filter((event) => event.sessionId === a.id);
   const projected = new Map<string, string>();
   for (const event of queueEvents) {
-    if ("timeline" in event.change) continue;
+    if (!("upsert" in event.change)) continue;
     for (const id of event.change.remove) projected.delete(id);
     for (const { item } of event.change.upsert)
       projected.set(item.id, item.status);
@@ -880,7 +880,7 @@ test("admission without a settled turn stays visible and protects the remaining 
   for (const { change } of f.app.store
     .queueEventsAfter(0, 1000)
     .filter((event) => event.sessionId === a.id)) {
-    if ("timeline" in change) continue;
+    if (!("upsert" in change)) continue;
     for (const id of change.remove) rows.delete(id);
     for (const row of change.upsert) rows.set(row.item.id, row);
   }

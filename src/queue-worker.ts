@@ -87,9 +87,11 @@ const backend: SyncBackend.SyncBackendConstructor = ({ storeId, payload }) =>
                   throw new Error("Queue sequence gap");
                 const eventEncoded: LiveStoreEvent.Global.Encoded = {
                   name:
-                    "timeline" in change
-                      ? "v1.TimelineChanged"
-                      : "v1.QueueChanged",
+                    "session" in change
+                      ? "v1.SessionChanged"
+                      : "timeline" in change
+                        ? "v1.TimelineChanged"
+                        : "v1.QueueChanged",
                   args: { sequence, sessionId, change },
                   clientId: "grove",
                   sessionId: "grove",
